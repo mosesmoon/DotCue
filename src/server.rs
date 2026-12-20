@@ -24,15 +24,16 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 use crate::hub::{Hub, Refusal, Role, is_code};
 use crate::net::{Library, content_type, lan_ips};
@@ -191,10 +192,78 @@ async fn guard(
     if app.hub.is_blocked(addr.ip()) {
         return (StatusCode::FORBIDDEN, "已封鎖").into_response();
     }
-    let mut res = next.run(req).await;
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let mut res = if cross_site(&req) {
+        (StatusCode::FORBIDDEN, "不接受跨網站的請求").into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = res.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     res
+}
+
+/// 會改變狀態或訂閱訊息的請求（所有 POST、`GET /api/s/…/events`），
+/// 帶有 `Origin` 而且和 `Host` 不同源時視為跨網站請求。沒有 `Origin` 的照常放行。
+fn cross_site(req: &Request) -> bool {
+    let path = req.uri().path();
+    let guarded = req.method() == Method::POST
+        || (req.method() == Method::GET
+            && path.starts_with("/api/s/")
+            && path.ends_with("/events"));
+    if !guarded {
+        return false;
+    }
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return false;
+    };
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    !origin
+        .to_str()
+        .ok()
+        .zip(host)
+        .is_some_and(|(origin, host)| same_origin(origin, host))
+}
+
+/// `Origin`（`scheme://主機[:埠]`）的主機與埠是否等於 `Host`。比較不分大小寫；
+/// 沒寫埠時依 scheme 用 80／443（`Host` 沒寫埠時用同一個預設值）。
+fn same_origin(origin: &str, host: &str) -> bool {
+    let origin = origin.trim();
+    let (default_port, authority) = if let Some(rest) = strip_prefix_ci(origin, "http://") {
+        (80, rest)
+    } else if let Some(rest) = strip_prefix_ci(origin, "https://") {
+        (443, rest)
+    } else {
+        return false; // 含 `null`
+    };
+    let authority = authority.trim_end_matches('/');
+    if authority.is_empty() || authority.contains(['/', '@', '?', '#']) {
+        return false;
+    }
+    host_port(authority, default_port) == host_port(host.trim(), default_port)
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+fn host_port(authority: &str, default_port: u16) -> (String, u16) {
+    let authority = authority.to_ascii_lowercase();
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && !p.contains(']')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_owned(), port);
+    }
+    (authority, default_port)
 }
 
 async fn index(State(app): State<App>) -> Html<String> {
@@ -355,34 +424,169 @@ async fn cmd(
     }
 }
 
-async fn send_file(path: std::path::PathBuf) -> Response {
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [(header::CONTENT_TYPE, content_type(&path))],
-            Body::from(bytes),
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+/// 串流時每塊的大小。
+const CHUNK: usize = 64 * 1024;
+
+/// `Range` 標頭的解析結果。
+enum RangeSpec {
+    /// 沒有（或看不懂、多區間）：回整檔。
+    Whole,
+    /// 合法區間（含頭尾）。
+    Part(u64, u64),
+    /// 不合法或超出檔尾：416。
+    Unsatisfiable,
+}
+
+fn parse_range(value: Option<&HeaderValue>, total: u64) -> RangeSpec {
+    let Some(spec) = value
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().strip_prefix("bytes="))
+    else {
+        return RangeSpec::Whole;
+    };
+    if spec.contains(',') {
+        return RangeSpec::Whole;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else {
+        return RangeSpec::Whole;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let num = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse::<u64>().ok())
+    };
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => RangeSpec::Whole,
+        // bytes=-n：最後 n 個位元組
+        (true, false) => match num(b) {
+            None => RangeSpec::Whole,
+            Some(n) => match n {
+                Some(n) if n > 0 && total > 0 => {
+                    RangeSpec::Part(total.saturating_sub(n), total - 1)
+                }
+                _ => RangeSpec::Unsatisfiable,
+            },
+        },
+        // bytes=a-
+        (false, true) => match num(a) {
+            None => RangeSpec::Whole,
+            Some(Some(start)) if start < total => RangeSpec::Part(start, total - 1),
+            Some(_) => RangeSpec::Unsatisfiable,
+        },
+        // bytes=a-b
+        (false, false) => match (num(a), num(b)) {
+            (Some(start), Some(end)) => match (start, end) {
+                (Some(start), Some(end)) if start <= end && start < total => {
+                    RangeSpec::Part(start, end.min(total - 1))
+                }
+                _ => RangeSpec::Unsatisfiable,
+            },
+            _ => RangeSpec::Whole,
+        },
     }
 }
 
-async fn deck_file(State(app): State<App>, Path((id, rest)): Path<(String, String)>) -> Response {
+/// 以串流送檔（不把整個檔案讀進記憶體），支援單一區間的 `Range`。
+async fn send_file(path: std::path::PathBuf, headers: &HeaderMap) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total = match file.metadata().await {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let (status, start, len, content_range) = match parse_range(headers.get(header::RANGE), total) {
+        RangeSpec::Whole => (StatusCode::OK, 0, total, None),
+        RangeSpec::Part(a, b) => (
+            StatusCode::PARTIAL_CONTENT,
+            a,
+            b - a + 1,
+            Some(format!("bytes {a}-{b}/{total}")),
+        ),
+        RangeSpec::Unsatisfiable => {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+            )
+                .into_response();
+        }
+    };
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let mut left = len;
+        while left > 0 {
+            let want = usize::try_from(left).map_or(CHUNK, |l| l.min(CHUNK));
+            let mut buf = vec![0u8; want];
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    left -= n as u64;
+                    if tx.send(Ok(buf)).await.is_err() {
+                        return; // 對方斷線
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+        }
+    });
+    let mut res = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, content_type_value(&path));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if let Some(cr) = content_range
+        && let Ok(v) = HeaderValue::from_str(&cr)
+    {
+        h.insert(header::CONTENT_RANGE, v);
+    }
+    res
+}
+
+fn content_type_value(path: &std::path::Path) -> HeaderValue {
+    HeaderValue::from_str(content_type(path))
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+async fn deck_file(
+    State(app): State<App>,
+    Path((id, rest)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
     match app.library.resolve(&id, &rest) {
-        Some(path) => send_file(path).await,
+        Some(path) => send_file(path, &headers).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
-async fn thumb(State(app): State<App>, Path((code, file)): Path<(String, String)>) -> Response {
+async fn thumb(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path((code, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_code(&code) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(n) = file
         .strip_suffix(".png")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u32>().ok())
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match app.hub.thumbs(&code) {
-        Some(dir) => send_file(dir.join(format!("{n}.png"))).await,
-        None => StatusCode::NOT_FOUND.into_response(),
+        Some(dir) => send_file(dir.join(format!("{n}.png")), &headers).await,
+        None => {
+            app.hub.note_miss(addr.ip());
+            StatusCode::NOT_FOUND.into_response()
+        }
     }
 }
 

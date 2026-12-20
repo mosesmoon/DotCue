@@ -295,6 +295,14 @@ impl Hub {
         false
     }
 
+    /// 記一次猜錯（例如猜不存在配對碼的縮圖）。本機豁免；達到門檻會封鎖並通知變更。
+    pub fn note_miss(&self, ip: IpAddr) {
+        let blocked = self.fail(&mut self.lock(), ip);
+        if blocked {
+            self.changed();
+        }
+    }
+
     /// 簡報或手機連上配對碼 `code`，回傳之後要推給它的訊息。
     pub fn subscribe(
         &self,
@@ -322,7 +330,8 @@ impl Hub {
                 .values()
                 .filter(|s| s.owner == Some(ip))
                 .count();
-            if inner.sessions.len() >= MAX_SESSIONS || (!exempt(ip) && mine >= MAX_SESSIONS_PER_IP)
+            // 本機（主持人自己）不受總數與每 IP 上限約束，免得被區域網路上的裝置佔滿名額。
+            if !exempt(ip) && (inner.sessions.len() >= MAX_SESSIONS || mine >= MAX_SESSIONS_PER_IP)
             {
                 return Err(Refusal::TooMany);
             }
@@ -932,7 +941,7 @@ mod tests {
         }
         drop(keep);
 
-        // 總數上限
+        // 總數上限：非本機被擋，本機（主持人）仍可建立
         let hub = Hub::new();
         for i in 0..MAX_SESSIONS {
             assert!(
@@ -941,10 +950,24 @@ mod tests {
             );
         }
         assert_eq!(
-            hub.subscribe("799999", Role::Deck, HOME).unwrap_err(),
+            hub.subscribe("799999", Role::Deck, LAN).unwrap_err(),
             Refusal::TooMany
         );
+        assert!(hub.subscribe("799998", Role::Deck, HOME).is_ok());
         assert!(hub.subscribe("700000", Role::Remote, LAN).is_ok());
+    }
+
+    #[test]
+    fn note_miss_counts_and_blocks_but_exempts_local() {
+        let hub = Hub::new();
+        for _ in 0..FAILURE_LIMIT * 2 {
+            hub.note_miss(HOME);
+        }
+        assert!(!hub.is_blocked(HOME));
+        for _ in 0..FAILURE_LIMIT {
+            hub.note_miss(LAN);
+        }
+        assert!(hub.is_blocked(LAN));
     }
 
     #[test]

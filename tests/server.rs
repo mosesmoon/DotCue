@@ -497,3 +497,190 @@ fn deck_sessions_per_ip_are_limited() {
         200
     );
 }
+
+/// 帶任意標頭的 GET／POST，回傳狀態碼、回應標頭與內容位元組。
+fn raw(method: &str, url: &str, headers: &[(&str, &str)]) -> (u16, ureq::http::HeaderMap, Vec<u8>) {
+    let a = agent();
+    let mut res = if method == "POST" {
+        let mut r = a.post(url);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.send(b"{\"t\":\"key\",\"k\":\"ArrowRight\"}".as_slice())
+            .unwrap()
+    } else {
+        let mut r = a.get(url);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.call().unwrap()
+    };
+    let status = res.status().as_u16();
+    let h = res.headers().clone();
+    let body = if url.contains("/events") {
+        Vec::new() // SSE 不會結束，只看標頭
+    } else {
+        res.body_mut().read_to_vec().unwrap_or_default()
+    };
+    (status, h, body)
+}
+
+#[test]
+fn cross_origin_posts_and_events_are_refused() {
+    let f = fixture();
+    let port = f.running.port;
+    let (_, mut deck) = Events::open("127.0.0.1", port, "/api/s/314159/events?role=deck");
+    deck.next();
+    let cmd = f.url("127.0.0.1", "/api/s/314159/cmd");
+    let events = f.url("127.0.0.1", "/api/s/314159/events?role=remote");
+
+    for origin in ["http://evil.example", "null", "http://127.0.0.1:1"] {
+        assert_eq!(raw("POST", &cmd, &[("Origin", origin)]).0, 403, "{origin}");
+        assert_eq!(
+            raw("GET", &events, &[("Origin", origin)]).0,
+            403,
+            "{origin}"
+        );
+    }
+    // 其他 GET 不受影響
+    assert_eq!(
+        raw(
+            "GET",
+            &f.url("127.0.0.1", "/api/info"),
+            &[("Origin", "http://evil.example")]
+        )
+        .0,
+        200
+    );
+    // 同源（Origin 和 Host 相同，不分大小寫）與沒有 Origin
+    let same = format!("http://127.0.0.1:{port}");
+    assert_eq!(raw("POST", &cmd, &[("Origin", &same)]).0, 200);
+    assert_eq!(raw("GET", &events, &[("Origin", &same)]).0, 200);
+    assert_eq!(
+        raw("POST", &cmd, &[("Origin", &same.to_uppercase())]).0,
+        200
+    );
+    assert_eq!(raw("POST", &cmd, &[]).0, 200);
+    drop(deck);
+}
+
+#[test]
+fn responses_are_nosniff() {
+    let f = fixture();
+    for path in ["/api/info", "/remote", "/nope"] {
+        let (_, h, _) = raw("GET", &f.url("127.0.0.1", path), &[]);
+        assert_eq!(
+            h.get("x-content-type-options").unwrap(),
+            "nosniff",
+            "{path}"
+        );
+    }
+    let (_, h, _) = raw(
+        "POST",
+        &f.url("127.0.0.1", "/api/s/123456/cmd"),
+        &[("Origin", "http://evil.example")],
+    );
+    assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+}
+
+#[test]
+fn thumbnail_guessing_is_counted_and_blocked() {
+    let Some(ip) = lan_ips().into_iter().next() else {
+        eprintln!("沒有區域網路 IP，略過");
+        return;
+    };
+    let host = ip.to_string();
+    let f = fixture();
+    // 格式不對：404，不計猜錯
+    for path in [
+        "/ppt/12345/1.png",
+        "/ppt/abcdef/1.png",
+        "/ppt/123456/x.png",
+        "/ppt/123456/+1.png",
+    ] {
+        for _ in 0..FAILURE_LIMIT {
+            assert_eq!(get(&f.url(&host, path)).0, 404, "{path}");
+        }
+    }
+    assert!(!f.hub.is_blocked(IpAddr::V4(ip)));
+    // 本機豁免
+    for _ in 0..FAILURE_LIMIT * 2 {
+        assert_eq!(get(&f.url("127.0.0.1", "/ppt/123456/1.png")).0, 404);
+    }
+    assert!(!f.hub.is_blocked(IpAddr::V4(ip)));
+    // 猜不存在的配對碼：累計到門檻後封鎖
+    for i in 0..FAILURE_LIMIT {
+        assert_eq!(
+            get(&f.url(&host, &format!("/ppt/{}/1.png", 200_000 + i))).0,
+            404
+        );
+    }
+    assert!(f.hub.is_blocked(IpAddr::V4(ip)));
+    assert_eq!(get(&f.url(&host, "/ppt/123456/1.png")).0, 403);
+}
+
+fn add_deck(f: &Fixture, name: &str, bytes: &[u8]) -> String {
+    let path = f.dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    f.library.add(Served {
+        path,
+        folder: false,
+    })
+}
+
+#[test]
+fn range_requests() {
+    let f = fixture();
+    let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let url = f.url("127.0.0.1", &add_deck(&f, "r.html", &data));
+
+    let (s, h, b) = raw("GET", &url, &[]);
+    assert_eq!((s, b.as_slice()), (200, data.as_slice()));
+    assert_eq!(h.get("content-length").unwrap(), "1000");
+    assert_eq!(h.get("accept-ranges").unwrap(), "bytes");
+
+    let cases: [(&str, u16, &str, &[u8]); 5] = [
+        ("bytes=10-19", 206, "bytes 10-19/1000", &data[10..20]),
+        ("bytes=990-", 206, "bytes 990-999/1000", &data[990..]),
+        ("bytes=-5", 206, "bytes 995-999/1000", &data[995..]),
+        ("bytes=990-5000", 206, "bytes 990-999/1000", &data[990..]),
+        ("bytes=0-0", 206, "bytes 0-0/1000", &data[..1]),
+    ];
+    for (range, status, cr, want) in cases {
+        let (s, h, b) = raw("GET", &url, &[("Range", range)]);
+        assert_eq!(s, status, "{range}");
+        assert_eq!(h.get("content-range").unwrap(), cr, "{range}");
+        assert_eq!(
+            h.get("content-length").unwrap(),
+            &want.len().to_string(),
+            "{range}"
+        );
+        assert_eq!(b, want, "{range}");
+    }
+    for range in ["bytes=1000-", "bytes=2000-3000", "bytes=5-2", "bytes=-0"] {
+        let (s, h, _) = raw("GET", &url, &[("Range", range)]);
+        assert_eq!(s, 416, "{range}");
+        assert_eq!(h.get("content-range").unwrap(), "bytes */1000", "{range}");
+    }
+    // 多區間與看不懂的單位：忽略，回整檔
+    for range in ["bytes=0-1,5-6", "items=0-1"] {
+        let (s, _, b) = raw("GET", &url, &[("Range", range)]);
+        assert_eq!((s, b.as_slice()), (200, data.as_slice()), "{range}");
+    }
+}
+
+#[test]
+fn large_file_streams_intact() {
+    let f = fixture();
+    let data: Vec<u8> = (0..3 * 1024 * 1024 + 12_345u32)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let url = f.url("127.0.0.1", &add_deck(&f, "big.mp4", &data));
+    let (s, h, b) = raw("GET", &url, &[]);
+    assert_eq!(s, 200);
+    assert_eq!(h.get("content-length").unwrap(), &data.len().to_string());
+    assert!(b == data, "整檔內容不一致（長度 {}）", b.len());
+    let (s, _, b) = raw("GET", &url, &[("Range", "bytes=1000000-1200000")]);
+    assert_eq!(s, 206);
+    assert!(b == data[1_000_000..=1_200_000]);
+}
