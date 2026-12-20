@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{Screen, ShowApi, THUMB_WIDTH};
+use crate::overlay::Style;
 
 /// 每一步之間留給 PowerPoint 更新狀態的時間。
 const GAP: Duration = Duration::from_millis(300);
@@ -204,9 +205,19 @@ fn run_with_gap(
 
     r.step("export_thumb 1", check_thumb(api, thumbs));
 
-    r.step("雷射筆開 (0.5, 0.5)", api.laser(Some((0.5, 0.5))));
-    r.step("雷射筆移到 (0.25, 0.75)", api.laser(Some((0.25, 0.75))));
-    r.step("雷射筆關", api.laser(None));
+    for (name, style) in [
+        ("紅", Style::Red),
+        ("綠", Style::Green),
+        ("藍", Style::Blue),
+        ("聚光", Style::Spotlight),
+    ] {
+        r.step(
+            &format!("雷射筆 {name}（開 (0.5, 0.5)、移到 (0.25, 0.75)）"),
+            api.laser(Some((0.5, 0.5)), style)
+                .and_then(|_| api.laser(Some((0.25, 0.75)), style)),
+        );
+    }
+    r.step("雷射筆關", api.laser(None, Style::Red));
     r.step("畫線", api.draw((0.2, 0.2), (0.8, 0.8), 0xFF0000));
     r.step("erase", api.erase());
     if end {
@@ -233,6 +244,8 @@ mod tests {
         screen: Screen,
         fail: Vec<&'static str>,
         ended: bool,
+        /// 雷射筆「開」時收到的樣式（依序）。
+        styles: Vec<Style>,
     }
 
     impl Fake {
@@ -243,6 +256,7 @@ mod tests {
                 screen: Screen::Normal,
                 fail: fail.to_vec(),
                 ended: false,
+                styles: Vec::new(),
             }
         }
         fn gate(&self, what: &str) -> Result<(), String> {
@@ -302,7 +316,10 @@ mod tests {
             self.gate("thumb")?;
             std::fs::write(path, [0x89, 0x50, 0x4E, 0x47, 0, 0]).map_err(|e| e.to_string())
         }
-        fn laser(&mut self, _: Option<(f64, f64)>) -> Result<(), String> {
+        fn laser(&mut self, at: Option<(f64, f64)>, style: Style) -> Result<(), String> {
+            if at.is_some() {
+                self.styles.push(style);
+            }
             self.gate("laser")
         }
         fn draw(&mut self, _: (f64, f64), _: (f64, f64), _: u32) -> Result<(), String> {
@@ -341,22 +358,27 @@ mod tests {
         assert!(!fake.ended, "run 不結束放映");
         assert!(!text.contains("結束放映"));
         assert!(report.ok(), "{text}");
-        assert_eq!(report.passed, 17);
-        assert!(text.lines().filter(|l| l.starts_with("PASS ")).count() == 17);
+        assert_eq!(report.passed, 19);
+        assert!(text.lines().filter(|l| l.starts_with("PASS ")).count() == 19);
+        for name in ["紅", "綠", "藍", "聚光"] {
+            assert!(text.contains(&format!("PASS 雷射筆 {name}")), "{text}");
+        }
+        let (r, g, b, spot) = (Style::Red, Style::Green, Style::Blue, Style::Spotlight);
+        assert_eq!(fake.styles, [r, r, g, g, b, b, spot, spot]);
         assert!(!text.contains("FAIL"));
         assert!(text.contains("備註 1 第二行"));
-        assert!(text.trim_end().ends_with("RESULT：通過 17 項，失敗 0 項"));
+        assert!(text.trim_end().ends_with("RESULT：通過 19 項，失敗 0 項"));
     }
 
     #[test]
     fn failures_do_not_stop_later_steps() {
         let (report, text) = go(&mut Fake::new(&["laser", "thumb"]), "fail");
         assert!(!report.ok());
-        assert_eq!(report.failed, 4);
+        assert_eq!(report.failed, 6);
         assert!(text.contains("FAIL export_thumb 1：thumb 壞了"));
         assert!(text.contains("FAIL 雷射筆關：laser 壞了"));
         assert!(text.contains("PASS erase"));
-        assert!(text.trim_end().ends_with("RESULT：通過 13 項，失敗 4 項"));
+        assert!(text.trim_end().ends_with("RESULT：通過 13 項，失敗 6 項"));
     }
 
     #[test]
@@ -373,10 +395,10 @@ mod tests {
         let (report, text) = go_with(&mut fake, "end", true);
         assert!(fake.ended);
         assert!(report.ok(), "{text}");
-        assert_eq!(report.passed, 18);
+        assert_eq!(report.passed, 20);
         let steps: Vec<&str> = text.lines().filter(|l| l.starts_with("PASS ")).collect();
         assert_eq!(steps.last(), Some(&"PASS 結束放映"));
-        assert!(text.trim_end().ends_with("RESULT：通過 18 項，失敗 0 項"));
+        assert!(text.trim_end().ends_with("RESULT：通過 20 項，失敗 0 項"));
     }
 
     #[test]
@@ -386,7 +408,7 @@ mod tests {
         assert!(!fake.ended);
         assert_eq!(report.failed, 1, "{text}");
         assert!(text.contains("FAIL 結束放映：end 壞了"));
-        assert!(text.trim_end().ends_with("RESULT：通過 17 項，失敗 1 項"));
+        assert!(text.trim_end().ends_with("RESULT：通過 19 項，失敗 1 項"));
     }
 
     #[test]

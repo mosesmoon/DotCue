@@ -3,6 +3,7 @@
 //! 只用到 PowerPoint 物件模型裡很穩定的部分：
 //! `Application.Presentations.Open`、`SlideShowSettings.Run`、`SlideShowWindow.View`
 //! 的 `Next/Previous/First/Last/GotoSlide/State/Exit`、`Slide.Export`、`DrawLine`、`EraseDrawing`。
+//! 雷射筆不經過 PowerPoint：只取放映視窗的位置，光點由 [`crate::overlay`] 的覆蓋層畫。
 
 use std::fmt;
 use std::mem::ManuallyDrop;
@@ -21,13 +22,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::{DISPID_PROPERTYPUT, GetActiveObject};
 use windows::Win32::System::Variant::{
-    VARENUM, VARIANT, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_I4, VT_R4, VT_R8, VariantChangeType,
-    VariantClear,
+    VARENUM, VARIANT, VT_BSTR, VT_DISPATCH, VT_I4, VT_R4, VT_R8, VariantChangeType, VariantClear,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, w};
 
-use super::{DeckInfo, Screen, ShowApi, Source, Status};
+use super::{DeckInfo, Screen, ShowApi, Source, Status, slide_rect};
+use crate::overlay::{self, Style};
 
 const LOCALE_USER_DEFAULT: u32 = 0x0400;
 const MSO_TRUE: i32 = -1;
@@ -38,8 +39,6 @@ const PP_BLACK: i32 = 3;
 const PP_WHITE: i32 = 4;
 // PpPlaceholderType
 const PP_PLACEHOLDER_BODY: i32 = 2;
-// PpSlideShowPointerType
-const PP_POINTER_AUTO_ARROW: i32 = 1;
 
 /// `RPC_S_SERVER_UNAVAILABLE`（Win32 錯誤 1722）包成 HRESULT 的值；`windows` 沒有現成的 HRESULT 常數。
 const RPC_S_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x800706BA_u32 as i32);
@@ -145,12 +144,6 @@ impl Var {
 
     fn f32(n: f32) -> Var {
         Var::with(VT_R4, |u| u.fltVal = n)
-    }
-
-    fn bool(b: bool) -> Var {
-        Var::with(VT_BOOL, |u| {
-            u.boolVal = windows::Win32::Foundation::VARIANT_BOOL(if b { -1 } else { 0 })
-        })
     }
 
     fn str(s: &str) -> Var {
@@ -357,7 +350,6 @@ pub struct Show {
     view: Disp,
     app: Disp,
     size: (f64, f64),
-    laser_on: bool,
     /// 上一次成功設定的畫筆顏色（0xBBGGRR）；沒變就不重設，省兩次跨行程呼叫。
     pen_color: Option<i32>,
     // 一定要放最後：欄位依宣告順序釋放，所有 COM 物件都要在 CoUninitialize 之前釋放。
@@ -397,25 +389,6 @@ fn same_file(a: &str, b: &Path) -> bool {
     let b = b.to_string_lossy();
     a.eq_ignore_ascii_case(&b)
         || a.replace('/', "\\").to_lowercase() == b.replace('/', "\\").to_lowercase()
-}
-
-/// 放映視窗的用戶區大小與投影片長寬比換算：投影片在視窗裡的位置（放映視窗可能有黑邊）。
-/// 視窗寬或高 ≤ 0（例如最小化）時無法換算。
-fn fit_point((w, h): (f64, f64), slide: (f64, f64), at: (f64, f64)) -> Result<(f64, f64), String> {
-    if w <= 0.0 || h <= 0.0 {
-        return Err("放映視窗沒有可用的大小（可能被最小化了）".into());
-    }
-    let aspect = if slide.1 > 0.0 {
-        slide.0 / slide.1
-    } else {
-        16.0 / 9.0
-    };
-    let (sw, sh) = if w / h > aspect {
-        (h * aspect, h)
-    } else {
-        (w, w / aspect)
-    };
-    Ok(((w - sw) / 2.0 + at.0 * sw, (h - sh) / 2.0 + at.1 * sh))
 }
 
 impl Show {
@@ -483,7 +456,6 @@ impl Show {
             view,
             app,
             size,
-            laser_on: false,
             pen_color: None,
             _com: com,
         })
@@ -528,24 +500,29 @@ impl Show {
         read().unwrap_or_default()
     }
 
-    /// 投影片上的比例座標換成螢幕座標（放映視窗可能有黑邊）。
-    fn screen_point(&self, at: (f64, f64)) -> Result<(i32, i32), String> {
+    /// 放映視窗客戶區在虛擬桌面上的範圍（實體像素）。
+    fn client_rect(&self) -> Result<overlay::Rect, String> {
         let hwnd = HWND(self.window.int("HWND")? as isize as *mut core::ffi::c_void);
         let mut rect = RECT::default();
-        // SAFETY: hwnd 是 PowerPoint 給的放映視窗代碼。
+        // SAFETY: hwnd 是 PowerPoint 給的放映視窗代碼；rect 是呼叫期間有效的區域變數。
         unsafe { GetClientRect(hwnd, &mut rect) }.map_err(|e| e.message().to_string())?;
-        let size = (
-            f64::from(rect.right - rect.left),
-            f64::from(rect.bottom - rect.top),
-        );
-        let (x, y) = fit_point(size, self.size, at)?;
-        let mut p = POINT {
-            x: x.round() as i32,
-            y: y.round() as i32,
-        };
-        // SAFETY: 同上。
-        let _ = unsafe { ClientToScreen(hwnd, &mut p) };
-        Ok((p.x, p.y))
+        // 客戶區左上角換成螢幕座標（第二螢幕可能是負值）
+        let mut origin = POINT { x: 0, y: 0 };
+        // SAFETY: 同上；origin 是呼叫期間有效的區域變數。
+        unsafe { ClientToScreen(hwnd, &mut origin) }
+            .ok()
+            .map_err(|e| e.message().to_string())?;
+        Ok(overlay::Rect {
+            x: origin.x,
+            y: origin.y,
+            w: rect.right - rect.left,
+            h: rect.bottom - rect.top,
+        })
+    }
+
+    /// 放映視窗裡投影片實際顯示的範圍（扣掉黑邊）。讀不到投影片長寬比時用整個客戶區。
+    fn slide_area(&self) -> Result<overlay::Rect, String> {
+        slide_rect(self.client_rect()?, self.size.0 / self.size.1)
     }
 
     /// PowerPoint 目前有幾個放映視窗。
@@ -654,25 +631,14 @@ impl ShowApi for Show {
             .map(drop)?)
     }
 
-    fn laser(&mut self, at: Option<(f64, f64)>) -> Result<(), String> {
+    fn laser(&mut self, at: Option<(f64, f64)>, style: Style) -> Result<(), String> {
         match at {
-            Some(at) => {
-                if !self.laser_on {
-                    self.view.put("LaserPointerEnabled", Var::bool(true))?;
-                    self.laser_on = true;
-                }
-                let (x, y) = self.screen_point(at)?;
-                // SAFETY: 移動滑鼠游標；PowerPoint 的雷射筆跟著游標走。
-                unsafe { SetCursorPos(x, y) }.map_err(|e| e.message().to_string())
+            Some((x, y)) => {
+                overlay::show(self.slide_area()?, style, x, y);
+                Ok(())
             }
             None => {
-                if self.laser_on {
-                    self.laser_on = false;
-                    self.view.put("LaserPointerEnabled", Var::bool(false))?;
-                    let _ = self
-                        .view
-                        .put("PointerType", Var::i32(PP_POINTER_AUTO_ARROW));
-                }
+                overlay::hide();
                 Ok(())
             }
         }
@@ -716,22 +682,6 @@ impl ShowApi for Show {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fit_point_rejects_empty_window() {
-        assert!(fit_point((0.0, 600.0), (960.0, 540.0), (0.5, 0.5)).is_err());
-        assert!(fit_point((800.0, 0.0), (960.0, 540.0), (0.5, 0.5)).is_err());
-        assert!(fit_point((-1.0, -1.0), (960.0, 540.0), (0.5, 0.5)).is_err());
-    }
-
-    #[test]
-    fn fit_point_letterboxes() {
-        // 4:3 的視窗放 16:9 的投影片：上下有黑邊
-        let (x, y) = fit_point((1600.0, 1200.0), (1600.0, 900.0), (0.0, 0.0)).unwrap();
-        assert_eq!((x, y), (0.0, 150.0));
-        let (x, y) = fit_point((1600.0, 1200.0), (1600.0, 900.0), (1.0, 1.0)).unwrap();
-        assert_eq!((x, y), (1600.0, 1050.0));
-    }
 
     #[test]
     fn com_error_classification() {

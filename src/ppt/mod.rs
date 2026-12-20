@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::hub::{Hub, Kind};
+use crate::overlay::{self, Style};
 
 /// 平台是否支援 PowerPoint 遙控。
 pub const SUPPORTED: bool = cfg!(windows);
@@ -72,7 +73,9 @@ pub trait ShowApi {
     fn goto(&mut self, page: u32) -> Result<(), String>;
     fn set_screen(&mut self, screen: Screen) -> Result<(), String>;
     fn export_thumb(&mut self, page: u32, path: &Path, width: u32) -> Result<(), String>;
-    fn laser(&mut self, at: Option<(f64, f64)>) -> Result<(), String>;
+    /// 顯示（`Some`）或隱藏（`None`）雷射光點；`style` 只在顯示時有意義。
+    /// 光點由 [`crate::overlay`] 的覆蓋層畫在放映畫面上。
+    fn laser(&mut self, at: Option<(f64, f64)>, style: Style) -> Result<(), String>;
     /// `color` 是 0xRRGGBB。
     fn draw(&mut self, from: (f64, f64), to: (f64, f64), color: u32) -> Result<(), String>;
     fn erase(&mut self) -> Result<(), String>;
@@ -93,6 +96,8 @@ pub struct Bridge {
     strokes: HashMap<u32, Vec<Stroke>>,
     current: Option<Stroke>,
     laser_seen: Option<Instant>,
+    /// 最近一次顯示雷射光點用的樣式；逾時自動關閉時沿用。
+    laser_style: Option<Style>,
     page: u32,
     screen: Option<Screen>,
 }
@@ -141,7 +146,7 @@ impl Bridge {
                     .is_some_and(|v| !v.is_null() && v != &json!(0) && v != &json!(false))
                 {
                     self.laser_seen = None;
-                    api.laser(None)
+                    api.laser(None, self.laser_style.unwrap_or(Style::Red))
                 } else {
                     let (Some(x), Some(y)) = (
                         cmd.get("x").and_then(Value::as_f64),
@@ -149,8 +154,10 @@ impl Bridge {
                     ) else {
                         return Ok(());
                     };
+                    let style = Style::parse(cmd.get("s").and_then(Value::as_str));
                     self.laser_seen = Some(Instant::now());
-                    api.laser(Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))))
+                    self.laser_style = Some(style);
+                    api.laser(Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))), style)
                 }
             }
             "pen" => self.pen(api, cmd),
@@ -227,7 +234,7 @@ impl Bridge {
     pub fn tick(&mut self, api: &mut dyn ShowApi) -> Result<(), String> {
         if self.laser_seen.is_some_and(|t| t.elapsed() > LASER_TIMEOUT) {
             self.laser_seen = None;
-            api.laser(None)?;
+            api.laser(None, self.laser_style.unwrap_or(Style::Red))?;
         }
         Ok(())
     }
@@ -283,6 +290,37 @@ pub fn status_state(status: Status) -> Map<String, Value> {
     m.insert("page".into(), status.page.into());
     m.insert("blank".into(), screen_code(status.screen).into());
     m
+}
+
+/// 手機可以選的雷射光點樣式代碼（和 [`Style::parse`] 對應）：紅、綠、藍、聚光。
+const POINTER_STYLES: [&str; 4] = ["r", "g", "b", "spot"];
+
+/// 放映視窗客戶區內，投影片實際顯示的範圍（投影片等比縮放後置中，上下或左右可能有黑邊）。
+///
+/// `client` 是客戶區（實體像素、虛擬桌面座標），`aspect` 是投影片的寬除以高；
+/// `aspect` 無效（非有限數或 ≤ 0）時退回整個客戶區。客戶區寬或高 ≤ 0（例如視窗被最小化）回傳錯誤。
+#[cfg(any(windows, test))]
+fn slide_rect(client: overlay::Rect, aspect: f64) -> Result<overlay::Rect, String> {
+    if client.w <= 0 || client.h <= 0 {
+        return Err("放映視窗沒有可用的大小（可能被最小化了）".into());
+    }
+    if !(aspect.is_finite() && aspect > 0.0) {
+        return Ok(client);
+    }
+    let (cw, ch) = (f64::from(client.w), f64::from(client.h));
+    let (sw, sh) = if cw / ch > aspect {
+        (ch * aspect, ch)
+    } else {
+        (cw, cw / aspect)
+    };
+    let w = (sw.round() as i32).clamp(1, client.w);
+    let h = (sh.round() as i32).clamp(1, client.h);
+    Ok(overlay::Rect {
+        x: client.x + (client.w - w) / 2,
+        y: client.y + (client.h - h) / 2,
+        w,
+        h,
+    })
 }
 
 /// 管理介面看到的 PowerPoint 放映狀態。
@@ -438,7 +476,7 @@ impl ShowApi for NoShow {
     fn export_thumb(&mut self, _: u32, _: &Path, _: u32) -> Result<(), String> {
         match *self {}
     }
-    fn laser(&mut self, _: Option<(f64, f64)>) -> Result<(), String> {
+    fn laser(&mut self, _: Option<(f64, f64)>, _: Style) -> Result<(), String> {
         match *self {}
     }
     fn draw(&mut self, _: (f64, f64), _: (f64, f64), _: u32) -> Result<(), String> {
@@ -525,6 +563,7 @@ where
                         stop: &stop,
                         last_error: &last_error,
                         poll: timing.poll,
+                        pointer: overlay::available(),
                     };
                     let r = drive_inner(&hub, &code, &mut rx, &mut api, &dir, &shared);
                     hub.close(&code);
@@ -557,6 +596,8 @@ struct Shared<'a> {
     stop: &'a AtomicBool,
     last_error: &'a Mutex<Option<String>>,
     poll: Duration,
+    /// 是否有覆蓋層可用（有才告訴手機可以選雷射光點樣式）。
+    pointer: bool,
 }
 
 /// 遙控主迴圈：轉送指令、定時回報頁碼、背景產生縮圖。放映結束或被要求停止時回傳 `Ok`；
@@ -574,6 +615,7 @@ pub fn drive(
         stop,
         last_error: &last_error,
         poll: POLL,
+        pointer: overlay::available(),
     };
     drive_inner(hub, code, rx, api, thumbs, &shared)
 }
@@ -611,7 +653,11 @@ fn drive_inner(
     let pages = info.notes.len().max(info.titles.len()) as u32;
     let mut bridge = Bridge::default();
     bridge.observe(status);
-    hub.post_state(code, full_state(&info, status));
+    let mut first = full_state(&info, status);
+    if shared.pointer {
+        first.insert("pointer".into(), json!(POINTER_STYLES));
+    }
+    hub.post_state(code, first);
 
     let mut next_thumb = 1u32;
     let _ = std::fs::create_dir_all(thumbs);
@@ -754,8 +800,8 @@ mod tests {
         fn export_thumb(&mut self, page: u32, path: &Path, _: u32) -> Result<(), String> {
             std::fs::write(path, format!("png {page}")).map_err(|e| e.to_string())
         }
-        fn laser(&mut self, at: Option<(f64, f64)>) -> Result<(), String> {
-            self.log.push(format!("laser {at:?}"));
+        fn laser(&mut self, at: Option<(f64, f64)>, style: Style) -> Result<(), String> {
+            self.log.push(format!("laser {at:?} {style:?}"));
             Ok(())
         }
         fn draw(&mut self, from: (f64, f64), to: (f64, f64), color: u32) -> Result<(), String> {
@@ -829,8 +875,119 @@ mod tests {
         b.handle(&mut api, &json!({"t":"laser","off":1})).unwrap();
         assert_eq!(
             api.log,
-            ["laser Some((0.5, 1.0))", "laser None", "laser None"]
+            [
+                "laser Some((0.5, 1.0)) Red",
+                "laser None Red",
+                "laser None Red"
+            ]
         );
+    }
+
+    #[test]
+    fn laser_style_follows_command() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        for cmd in [
+            json!({"t":"laser","x":0.2,"y":0.3,"s":"g"}),
+            json!({"t":"laser","x":0.4,"y":0.5,"s":"spot"}),
+            json!({"t":"laser","x":0.6,"y":0.7,"s":"b"}),
+            json!({"t":"laser","x":0.8,"y":0.9,"s":"???"}),
+            json!({"t":"laser","x":0.1,"y":0.1}),
+        ] {
+            b.handle(&mut api, &cmd).unwrap();
+        }
+        assert_eq!(
+            api.log,
+            [
+                "laser Some((0.2, 0.3)) Green",
+                "laser Some((0.4, 0.5)) Spotlight",
+                "laser Some((0.6, 0.7)) Blue",
+                "laser Some((0.8, 0.9)) Red",
+                "laser Some((0.1, 0.1)) Red",
+            ]
+        );
+    }
+
+    #[test]
+    fn laser_off_and_timeout_remember_last_style() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        b.handle(&mut api, &json!({"t":"laser","x":0.5,"y":0.5,"s":"g"}))
+            .unwrap();
+        b.handle(&mut api, &json!({"t":"laser","off":1})).unwrap();
+        b.handle(&mut api, &json!({"t":"laser","x":0.5,"y":0.5,"s":"spot"}))
+            .unwrap();
+        b.laser_seen = Some(Instant::now() - LASER_TIMEOUT * 2);
+        b.tick(&mut api).unwrap();
+        assert_eq!(
+            api.log,
+            [
+                "laser Some((0.5, 0.5)) Green",
+                "laser None Green",
+                "laser Some((0.5, 0.5)) Spotlight",
+                "laser None Spotlight",
+            ]
+        );
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> overlay::Rect {
+        overlay::Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn slide_rect_without_bars() {
+        // 16:9 投影片在 16:9 視窗：整個客戶區
+        assert_eq!(
+            slide_rect(rect(0, 0, 1920, 1080), 16.0 / 9.0).unwrap(),
+            rect(0, 0, 1920, 1080)
+        );
+    }
+
+    #[test]
+    fn slide_rect_pillarboxes_narrow_slide() {
+        // 4:3 投影片在 16:9 視窗：左右黑邊、置中
+        assert_eq!(
+            slide_rect(rect(0, 0, 1920, 1080), 4.0 / 3.0).unwrap(),
+            rect(240, 0, 1440, 1080)
+        );
+    }
+
+    #[test]
+    fn slide_rect_letterboxes_wide_slide() {
+        // 16:9 投影片在 4:3 視窗：上下黑邊
+        assert_eq!(
+            slide_rect(rect(0, 0, 1600, 1200), 16.0 / 9.0).unwrap(),
+            rect(0, 150, 1600, 900)
+        );
+    }
+
+    #[test]
+    fn slide_rect_keeps_window_origin() {
+        // 第二螢幕在主螢幕左邊（負座標）、或在右下方
+        assert_eq!(
+            slide_rect(rect(-1920, 0, 1920, 1080), 4.0 / 3.0).unwrap(),
+            rect(-1680, 0, 1440, 1080)
+        );
+        assert_eq!(
+            slide_rect(rect(2560, -300, 1600, 1200), 16.0 / 9.0).unwrap(),
+            rect(2560, -150, 1600, 900)
+        );
+    }
+
+    #[test]
+    fn slide_rect_rejects_empty_window() {
+        for (w, h) in [(0, 600), (800, 0), (-1, -1), (0, 0)] {
+            assert!(
+                slide_rect(rect(10, 20, w, h), 16.0 / 9.0).is_err(),
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn slide_rect_falls_back_to_client_on_bad_aspect() {
+        let client = rect(100, -50, 1280, 720);
+        for aspect in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(slide_rect(client, aspect).unwrap(), client, "{aspect}");
+        }
     }
 
     #[test]
@@ -1032,6 +1189,48 @@ mod tests {
         assert_eq!(c.phase(), Phase::Ended);
         assert!(hub.snapshot().is_empty(), "session closed");
         assert_eq!(c.last_error(), None);
+    }
+
+    /// 跑一遍 `drive_inner`（第二次讀狀態就回報放映結束），回傳手機連上後收到的完整狀態。
+    fn first_state(pointer: bool, name: &str) -> Value {
+        let hub = Hub::new();
+        let (code, _, mut rx) = hub.create_local(Kind::PowerPoint);
+        let dir =
+            std::env::temp_dir().join(format!("dotcue-pointer-{name}-{}", std::process::id()));
+        let last_error = Mutex::new(None);
+        let stop = AtomicBool::new(false);
+        let shared = Shared {
+            stop: &stop,
+            last_error: &last_error,
+            poll: Duration::from_millis(2),
+            pointer,
+        };
+        let mut api = scripted([Ok(None)]);
+        drive_inner(&hub, &code, &mut rx, &mut api, &dir, &shared).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let phone: IpAddr = [192, 168, 1, 9].into();
+        let (_, mut remote) = hub.subscribe(&code, Role::Remote, phone).unwrap();
+        let mut state = None;
+        while let Ok(m) = remote.try_recv() {
+            if m["t"] == "state" {
+                state = Some(m);
+            }
+        }
+        state.expect("手機收到完整狀態")
+    }
+
+    #[test]
+    fn full_state_lists_pointer_styles_when_overlay_available() {
+        let s = first_state(true, "on");
+        assert_eq!(s["pointer"], json!(["r", "g", "b", "spot"]));
+        assert_eq!(s["kind"], "ppt");
+    }
+
+    #[test]
+    fn full_state_omits_pointer_without_overlay() {
+        let s = first_state(false, "off");
+        assert!(s.get("pointer").is_none(), "{s}");
+        assert_eq!(s["kind"], "ppt");
     }
 
     #[test]
