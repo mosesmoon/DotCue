@@ -66,7 +66,8 @@ fn post_with_origin(url: &str, origin: &str) -> (u16, String) {
 fn https_info_and_http_info_agree() {
     let s = start(true);
     let https = s.https_port.expect("應該有 HTTPS 埠");
-    assert!(https > s.port);
+    // 測試讓系統挑埠（port: 0），HTTPS 埠也是系統挑的，兩者只保證不同、不保證大小順序。
+    assert_ne!(https, s.port);
 
     let (status, v) = get_json(&format!("https://127.0.0.1:{https}/api/info"));
     assert_eq!(status, 200);
