@@ -54,6 +54,7 @@ codesign --force --deep --sign - "$app"
 
 mkdir -p dist/dmg
 cp -R "$app" dist/dmg/
+cp LICENSE dist/dmg/LICENSE
 ln -s /Applications dist/dmg/Applications
 dmg="dist/dotcue-${version}-macos-universal.dmg"
 rm -f "$dmg"

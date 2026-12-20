@@ -8,8 +8,9 @@ appimagetool_version=1.9.1
 
 app=dist/AppDir
 rm -rf "$app" && mkdir -p "$app/usr/bin" "$app/usr/share/applications" \
-  "$app/usr/share/icons/hicolor/256x256/apps"
+  "$app/usr/share/icons/hicolor/256x256/apps" "$app/usr/share/licenses/dotcue"
 install -m 755 target/release/dotcue "$app/usr/bin/dotcue"
+install -m 644 LICENSE "$app/usr/share/licenses/dotcue/LICENSE"
 install -m 644 assets/icons/256.png "$app/usr/share/icons/hicolor/256x256/apps/dotcue.png"
 cat > "$app/usr/share/applications/dotcue.desktop" <<DESKTOP
 [Desktop Entry]

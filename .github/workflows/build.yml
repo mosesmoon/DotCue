@@ -77,6 +77,7 @@ jobs:
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
           Copy-Item target/release/dotcue.exe "dist/$name/"
           Copy-Item README.md "dist/$name/"
+          Copy-Item LICENSE "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@v7
         with:
@@ -144,9 +145,28 @@ jobs:
           path: dist/dotcue-*.AppImage
           if-no-files-found: error
 
+  # Runs only for tags: the tag vX.Y.Z must match the version in Cargo.toml.
+  # The release job needs this one, so a mismatch never produces a Release.
+  version-check:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare tag with Cargo.toml
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "tag:        ${tag_version}"
+          echo "Cargo.toml: ${cargo_version}"
+          if [ -z "$cargo_version" ] || [ "$tag_version" != "$cargo_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version '${cargo_version}'"
+            exit 1
+          fi
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos, linux]
+    needs: [version-check, windows, macos, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,7 +175,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum -- * > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
-          files: dist/*
+          files: |
+            dist/*
+            SHA256SUMS.txt
           generate_release_notes: true
