@@ -23,9 +23,14 @@ impl Report {
     }
 }
 
-/// 執行全部檢查，輸出寫到 `out`，縮圖暫存在 `thumbs`。
+/// 執行全部檢查，輸出寫到 `out`，縮圖暫存在 `thumbs`。不會結束放映。
 pub fn run(api: &mut dyn ShowApi, out: &mut dyn Write, thumbs: &Path) -> Report {
-    run_with_gap(api, out, thumbs, GAP)
+    run_with_gap(api, out, thumbs, GAP, false)
+}
+
+/// 和 [`run`] 一樣，最後再結束放映（[`ShowApi::end`]），結果也算一個步驟。
+pub fn run_and_end(api: &mut dyn ShowApi, out: &mut dyn Write, thumbs: &Path) -> Report {
+    run_with_gap(api, out, thumbs, GAP, true)
 }
 
 struct Runner<'a> {
@@ -107,6 +112,7 @@ fn run_with_gap(
     out: &mut dyn Write,
     thumbs: &Path,
     gap: Duration,
+    end: bool,
 ) -> Report {
     let mut r = Runner {
         out,
@@ -203,6 +209,9 @@ fn run_with_gap(
     r.step("雷射筆關", api.laser(None));
     r.step("畫線", api.draw((0.2, 0.2), (0.8, 0.8), 0xFF0000));
     r.step("erase", api.erase());
+    if end {
+        r.step("結束放映", api.end());
+    }
 
     let report = r.report;
     let _ = writeln!(
@@ -223,6 +232,7 @@ mod tests {
         pages: u32,
         screen: Screen,
         fail: Vec<&'static str>,
+        ended: bool,
     }
 
     impl Fake {
@@ -232,6 +242,7 @@ mod tests {
                 pages: 5,
                 screen: Screen::Normal,
                 fail: fail.to_vec(),
+                ended: false,
             }
         }
         fn gate(&self, what: &str) -> Result<(), String> {
@@ -300,23 +311,35 @@ mod tests {
         fn erase(&mut self) -> Result<(), String> {
             Ok(())
         }
+        fn end(&mut self) -> Result<(), String> {
+            self.gate("end")?;
+            self.ended = true;
+            Ok(())
+        }
     }
 
     fn dir(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("dotcue-check-{name}-{}", std::process::id()))
     }
 
-    fn go(fake: &mut Fake, name: &str) -> (Report, String) {
+    fn go_with(fake: &mut Fake, name: &str, end: bool) -> (Report, String) {
         let d = dir(name);
         let mut out = Vec::new();
-        let report = run_with_gap(fake, &mut out, &d, Duration::ZERO);
+        let report = run_with_gap(fake, &mut out, &d, Duration::ZERO, end);
         let _ = std::fs::remove_dir_all(&d);
         (report, String::from_utf8(out).unwrap())
     }
 
+    fn go(fake: &mut Fake, name: &str) -> (Report, String) {
+        go_with(fake, name, false)
+    }
+
     #[test]
     fn all_pass() {
-        let (report, text) = go(&mut Fake::new(&[]), "pass");
+        let mut fake = Fake::new(&[]);
+        let (report, text) = go(&mut fake, "pass");
+        assert!(!fake.ended, "run 不結束放映");
+        assert!(!text.contains("結束放映"));
         assert!(report.ok(), "{text}");
         assert_eq!(report.passed, 17);
         assert!(text.lines().filter(|l| l.starts_with("PASS ")).count() == 17);
@@ -342,6 +365,28 @@ mod tests {
         let (report, text) = go(&mut Fake::new(&["next"]), "next");
         assert_eq!(report.failed, 1, "{text}");
         assert!(text.contains("FAIL next：next 壞了"));
+    }
+
+    #[test]
+    fn run_and_end_ends_the_show_as_last_step() {
+        let mut fake = Fake::new(&[]);
+        let (report, text) = go_with(&mut fake, "end", true);
+        assert!(fake.ended);
+        assert!(report.ok(), "{text}");
+        assert_eq!(report.passed, 18);
+        let steps: Vec<&str> = text.lines().filter(|l| l.starts_with("PASS ")).collect();
+        assert_eq!(steps.last(), Some(&"PASS 結束放映"));
+        assert!(text.trim_end().ends_with("RESULT：通過 18 項，失敗 0 項"));
+    }
+
+    #[test]
+    fn failed_end_is_reported() {
+        let mut fake = Fake::new(&["end"]);
+        let (report, text) = go_with(&mut fake, "end-fail", true);
+        assert!(!fake.ended);
+        assert_eq!(report.failed, 1, "{text}");
+        assert!(text.contains("FAIL 結束放映：end 壞了"));
+        assert!(text.trim_end().ends_with("RESULT：通過 17 項，失敗 1 項"));
     }
 
     #[test]

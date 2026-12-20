@@ -12,7 +12,7 @@ mod com;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,12 @@ pub const SUPPORTED: bool = cfg!(windows);
 const LASER_TIMEOUT: Duration = Duration::from_millis(2500);
 /// 多久檢查一次 PowerPoint 的頁碼。
 const POLL: Duration = Duration::from_millis(250);
+/// 讀取放映狀態連續失敗超過這麼多次（約 2 秒）才放棄遙控；中間成功一次就重新計算。
+const MAX_STATUS_ERRORS: u32 = 8;
+/// 停止遙控時最多等背景執行緒多久，逾時就放手讓它自己結束。
+const STOP_WAIT: Duration = Duration::from_secs(2);
+/// 沒有縮圖要匯出時，主迴圈每一輪休息多久。
+const IDLE: Duration = Duration::from_millis(20);
 /// 縮圖寬度（像素）。
 pub const THUMB_WIDTH: u32 = 640;
 
@@ -70,6 +76,9 @@ pub trait ShowApi {
     /// `color` 是 0xRRGGBB。
     fn draw(&mut self, from: (f64, f64), to: (f64, f64), color: u32) -> Result<(), String>;
     fn erase(&mut self) -> Result<(), String>;
+    /// 結束放映。只給診斷（`--ppt-check`）收尾用；遙控流程（[`Bridge`]、[`drive`]）
+    /// 不呼叫它——停止遙控不會結束使用者的放映。
+    fn end(&mut self) -> Result<(), String>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,7 +299,17 @@ pub struct Controller {
     pub source: Source,
     phase: Arc<Mutex<Phase>>,
     stop: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
+    /// 停止時最多等多久。
+    stop_wait: Duration,
+    /// 第一次呼叫 [`Controller::stop`] 時定下的等待期限；之後再呼叫（例如 `Drop`）不會再多等。
+    stop_deadline: Option<Instant>,
+}
+
+/// 鎖住 Mutex；持有鎖的執行緒 panic 過也照樣取得內容。
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,19 +322,45 @@ pub enum Source {
 
 impl Controller {
     pub fn phase(&self) -> Phase {
-        self.phase.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.phase).clone()
     }
 
     pub fn is_active(&self) -> bool {
         matches!(self.phase(), Phase::Starting | Phase::Running { .. })
     }
 
-    /// 停止遙控（不會關掉 PowerPoint 的放映）。
-    pub fn stop(&mut self) {
+    /// 最近一次指令、雷射筆逾時、讀取狀態或匯出縮圖失敗的訊息（含是哪個動作）。
+    /// 之後的成功不會清掉它，新的錯誤會覆蓋它。
+    pub fn last_error(&self) -> Option<String> {
+        lock(&self.last_error).clone()
+    }
+
+    /// 要求背景執行緒停止，不等待（不會關掉 PowerPoint 的放映）。
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
+    }
+
+    /// 背景執行緒是否已經結束（收尾都做完了）。
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// 停止遙控（不會關掉 PowerPoint 的放映）。最多等約 2 秒；
+    /// 背景執行緒卡在 PowerPoint 上（例如還在啟動）時就放手，讓它之後自己做完收尾。
+    pub fn stop(&mut self) {
+        self.request_stop();
+        let deadline = *self
+            .stop_deadline
+            .get_or_insert_with(|| Instant::now() + self.stop_wait);
+        while !self.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.is_finished()
+            && let Some(t) = self.thread.take()
+        {
             let _ = t.join();
         }
+        // 逾時：JoinHandle 留著（is_finished 才不會誤報），Controller 釋放時自然分離。
     }
 }
 
@@ -340,14 +385,18 @@ pub fn spawn(hub: Arc<Hub>, source: Source) -> Controller {
     }
 }
 
-/// 在目前的執行緒上連線並跑一遍診斷（COM 物件只能在建立它的執行緒使用）。
-/// 連不上 PowerPoint 時回傳 `Err`。
+/// 在目前的執行緒上連線並跑一遍診斷（COM 物件只能在建立它的執行緒使用），
+/// 連不上 PowerPoint 時回傳 `Err`。放映是診斷自己開的（`Source::Open`）才在最後結束它
+/// （也算一個步驟）；接手使用者已經在放映的簡報（`Source::Attach`）時不結束。
 pub fn check(source: Source, out: &mut dyn std::io::Write) -> Result<check::Report, String> {
     #[cfg(windows)]
     {
         let mut api = com::Show::connect(&source)?;
         let dir = std::env::temp_dir().join(format!("dotcue-check-{}", std::process::id()));
-        let report = check::run(&mut api, out, &dir);
+        let report = match source {
+            Source::Open(_) => check::run_and_end(&mut api, out, &dir),
+            Source::Attach => check::run(&mut api, out, &dir),
+        };
         let _ = std::fs::remove_dir_all(&dir);
         Ok(report)
     }
@@ -398,7 +447,44 @@ impl ShowApi for NoShow {
     fn erase(&mut self) -> Result<(), String> {
         match *self {}
     }
+    fn end(&mut self) -> Result<(), String> {
+        match *self {}
+    }
 }
+
+/// 縮圖的根資料夾：底下每場放映一個以連線碼命名的子資料夾。
+/// 測試用帶行程編號的資料夾，免得清理時刪到同時在跑的其他行程（或真正的 DotCue）的縮圖。
+fn thumbs_root() -> PathBuf {
+    let tmp = std::env::temp_dir();
+    if cfg!(test) {
+        tmp.join(format!("dotcue-thumbs-test-{}", std::process::id()))
+    } else {
+        tmp.join("dotcue-thumbs")
+    }
+}
+
+/// 清掉上次被強制關掉時留下的縮圖。只在行程內第一次開始遙控時做一次，
+/// 之後同一行程內的放映互不影響（`call_once` 會讓同時呼叫的人等清理做完）。
+fn clean_stale_thumbs(root: &Path) {
+    static CLEAN: Once = Once::new();
+    CLEAN.call_once(|| {
+        let _ = std::fs::remove_dir_all(root);
+    });
+}
+
+/// 背景執行緒和 [`Controller`] 共用的設定。
+#[derive(Clone, Copy)]
+struct Timing {
+    /// 多久檢查一次 PowerPoint 的頁碼。
+    poll: Duration,
+    /// 停止時最多等多久。
+    stop_wait: Duration,
+}
+
+const TIMING: Timing = Timing {
+    poll: POLL,
+    stop_wait: STOP_WAIT,
+};
 
 /// 用任意的 [`ShowApi`] 開始遙控。`connect` 在背景執行緒裡呼叫
 /// （COM 物件只能在建立它的執行緒上使用）。
@@ -407,19 +493,40 @@ where
     A: ShowApi,
     F: FnOnce() -> Result<A, String> + Send + 'static,
 {
+    spawn_timed(hub, source, connect, TIMING)
+}
+
+fn spawn_timed<A, F>(hub: Arc<Hub>, source: Source, connect: F, timing: Timing) -> Controller
+where
+    A: ShowApi,
+    F: FnOnce() -> Result<A, String> + Send + 'static,
+{
+    // 在建立任何縮圖資料夾之前（呼叫端的執行緒上）清掉舊的。
+    let root = thumbs_root();
+    clean_stale_thumbs(&root);
     let phase = Arc::new(Mutex::new(Phase::Starting));
     let stop = Arc::new(AtomicBool::new(false));
+    let last_error = Arc::new(Mutex::new(None));
     let thread = {
-        let (phase, stop) = (phase.clone(), stop.clone());
+        let (phase, stop, last_error) = (phase.clone(), stop.clone(), last_error.clone());
         std::thread::Builder::new()
             .name("dotcue-ppt".into())
             .spawn(move || {
-                let set = |p: Phase| *phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                let set = |p: Phase| *lock(&phase) = p;
                 let result = connect().and_then(|mut api| {
+                    // 連線期間（PowerPoint 啟動可能要好幾秒）就被要求停止：不開 Session。
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     let (code, _, mut rx) = hub.create_local(Kind::PowerPoint);
                     set(Phase::Running { code: code.clone() });
-                    let dir = std::env::temp_dir().join("dotcue-thumbs").join(&code);
-                    let r = drive(&hub, &code, &mut rx, &mut api, &dir, &stop);
+                    let dir = root.join(&code);
+                    let shared = Shared {
+                        stop: &stop,
+                        last_error: &last_error,
+                        poll: timing.poll,
+                    };
+                    let r = drive_inner(&hub, &code, &mut rx, &mut api, &dir, &shared);
                     hub.close(&code);
                     let _ = std::fs::remove_dir_all(&dir);
                     r
@@ -432,17 +539,28 @@ where
             .ok()
     };
     if thread.is_none() {
-        *phase.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Failed("無法建立執行緒".into());
+        *lock(&phase) = Phase::Failed("無法建立執行緒".into());
     }
     Controller {
         source,
         phase,
         stop,
+        last_error,
         thread,
+        stop_wait: timing.stop_wait,
+        stop_deadline: None,
     }
 }
 
-/// 遙控主迴圈：轉送指令、定時回報頁碼、背景產生縮圖。放映結束或被要求停止時回傳。
+/// [`drive_inner`] 需要、和 [`Controller`] 共用的東西。
+struct Shared<'a> {
+    stop: &'a AtomicBool,
+    last_error: &'a Mutex<Option<String>>,
+    poll: Duration,
+}
+
+/// 遙控主迴圈：轉送指令、定時回報頁碼、背景產生縮圖。放映結束或被要求停止時回傳 `Ok`；
+/// 讀取放映狀態連續失敗太多次時回傳最後的錯誤。
 pub fn drive(
     hub: &Hub,
     code: &str,
@@ -451,7 +569,42 @@ pub fn drive(
     thumbs: &Path,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    let last_error = Mutex::new(None);
+    let shared = Shared {
+        stop,
+        last_error: &last_error,
+        poll: POLL,
+    };
+    drive_inner(hub, code, rx, api, thumbs, &shared)
+}
+
+/// 錯誤訊息裡用來說明是哪個指令，例如「指令 key ArrowRight」。
+fn describe(cmd: &Value) -> String {
+    let t = cmd.get("t").and_then(Value::as_str).unwrap_or("?");
+    let detail = ["k", "a", "m"]
+        .iter()
+        .find_map(|k| cmd.get(*k).and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| cmd.get("n").map(Value::to_string));
+    match detail {
+        Some(d) => format!("指令 {t} {d}"),
+        None => format!("指令 {t}"),
+    }
+}
+
+fn drive_inner(
+    hub: &Hub,
+    code: &str,
+    rx: &mut UnboundedReceiver<Value>,
+    api: &mut dyn ShowApi,
+    thumbs: &Path,
+    shared: &Shared,
+) -> Result<(), String> {
+    let record = |e: String| *lock(shared.last_error) = Some(e);
+    let stopped = || shared.stop.load(Ordering::Relaxed);
     let info = api.info()?;
+    if stopped() {
+        return Ok(());
+    }
     let Some(mut status) = api.status()? else {
         return Ok(());
     };
@@ -463,16 +616,22 @@ pub fn drive(
     let mut next_thumb = 1u32;
     let _ = std::fs::create_dir_all(thumbs);
     let mut last_poll = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    let mut errors = 0u32;
+    while !stopped() {
         while let Ok(cmd) = rx.try_recv() {
-            // 單一指令失敗（例如在最後一頁按下一頁）不該中斷整場遙控
-            let _ = bridge.handle(api, &cmd);
+            // 單一指令失敗（例如在最後一頁按下一頁）不該中斷整場遙控，記下來給管理介面看
+            if let Err(e) = bridge.handle(api, &cmd) {
+                record(format!("{}：{e}", describe(&cmd)));
+            }
         }
-        let _ = bridge.tick(api);
-        if last_poll.elapsed() >= POLL {
+        if let Err(e) = bridge.tick(api) {
+            record(format!("雷射筆逾時關閉：{e}"));
+        }
+        if last_poll.elapsed() >= shared.poll {
             last_poll = Instant::now();
             match api.status() {
                 Ok(Some(now)) => {
+                    errors = 0;
                     if now != status {
                         status = now;
                         bridge.observe(now);
@@ -480,18 +639,20 @@ pub fn drive(
                     }
                 }
                 Ok(None) => return Ok(()),
-                Err(_) => return Ok(()), // 放映視窗被關掉時，COM 呼叫會失敗
+                // 暫時讀不到（例如 PowerPoint 忙碌）先忍耐；連續失敗太多次才放棄
+                Err(e) => {
+                    record(format!("讀取放映狀態：{e}"));
+                    errors += 1;
+                    if errors > MAX_STATUS_ERRORS {
+                        return Err(e);
+                    }
+                }
             }
         }
         if next_thumb <= pages {
-            if api
-                .export_thumb(
-                    next_thumb,
-                    &thumbs.join(format!("{next_thumb}.png")),
-                    THUMB_WIDTH,
-                )
-                .is_err()
-            {
+            let path = thumbs.join(format!("{next_thumb}.png"));
+            if let Err(e) = api.export_thumb(next_thumb, &path, THUMB_WIDTH) {
+                record(format!("匯出第 {next_thumb} 頁縮圖：{e}"));
                 next_thumb = pages + 1; // 匯出失敗就不再提供縮圖
             } else if next_thumb == pages {
                 hub.set_thumbs(code, thumbs.to_path_buf());
@@ -501,7 +662,7 @@ pub fn drive(
             }
             next_thumb += 1;
         } else {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(IDLE.min(shared.poll));
         }
     }
     Ok(())
@@ -511,7 +672,9 @@ pub fn drive(
 mod tests {
     use super::*;
     use crate::hub::Role;
+    use std::collections::VecDeque;
     use std::net::IpAddr;
+    use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]
     struct Fake {
@@ -520,6 +683,22 @@ mod tests {
         pages: u32,
         screen: Option<Screen>,
         ended: bool,
+        /// `status` 依序先回傳這些結果，用完才照目前狀態回答。
+        script: VecDeque<Result<Option<Status>, String>>,
+        /// `status` 被呼叫了幾次（Fake 搬進背景執行緒後，測試靠它知道進度）。
+        status_calls: Arc<AtomicUsize>,
+        /// 這些操作會失敗。
+        fail: Vec<&'static str>,
+    }
+
+    impl Fake {
+        fn gate(&self, what: &str) -> Result<(), String> {
+            if self.fail.contains(&what) {
+                Err(format!("{what} 壞了"))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     impl ShowApi for Fake {
@@ -532,12 +711,17 @@ mod tests {
             })
         }
         fn status(&mut self) -> Result<Option<Status>, String> {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(r) = self.script.pop_front() {
+                return r;
+            }
             Ok((!self.ended).then_some(Status {
                 page: self.page,
                 screen: self.screen.unwrap_or(Screen::Normal),
             }))
         }
         fn next(&mut self) -> Result<(), String> {
+            self.gate("next")?;
             self.page = (self.page + 1).min(self.pages);
             self.log.push("next".into());
             Ok(())
@@ -580,6 +764,11 @@ mod tests {
         }
         fn erase(&mut self) -> Result<(), String> {
             self.log.push("erase".into());
+            Ok(())
+        }
+        fn end(&mut self) -> Result<(), String> {
+            self.log.push("end".into());
+            self.ended = true;
             Ok(())
         }
     }
@@ -741,5 +930,214 @@ mod tests {
         assert_eq!(c.phase(), Phase::Ended);
         assert!(hub.snapshot().is_empty(), "session closed");
         assert!(!dir.exists(), "thumbnails cleaned up");
+    }
+
+    /// 測試用的短間隔，不必真的等好幾秒。
+    const FAST: Timing = Timing {
+        poll: Duration::from_millis(2),
+        stop_wait: Duration::from_millis(300),
+    };
+
+    const PAGE1: Status = Status {
+        page: 1,
+        screen: Screen::Normal,
+    };
+
+    /// 等到條件成立，最多 5 秒。
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < deadline, "等不到：{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn running_code(c: &Controller) -> String {
+        let mut code = String::new();
+        wait_until("開始放映", || match c.phase() {
+            Phase::Running { code: k } => {
+                code = k;
+                true
+            }
+            _ => false,
+        });
+        code
+    }
+
+    /// 第一次讀狀態成功，接著依序回傳 `then`。
+    fn scripted(then: impl IntoIterator<Item = Result<Option<Status>, String>>) -> Fake {
+        let mut f = fake();
+        f.script.push_back(Ok(Some(PAGE1)));
+        f.script.extend(then);
+        f
+    }
+
+    #[test]
+    fn transient_status_errors_do_not_end_remote() {
+        // 連續 8 次失敗（還沒超過上限）之後恢復
+        let f = scripted((1..=MAX_STATUS_ERRORS).map(|i| Err(format!("忙碌 {i}"))));
+        let calls = f.status_calls.clone();
+        let hub = Hub::new();
+        let mut c = spawn_timed(hub.clone(), Source::Attach, move || Ok(f), FAST);
+        let code = running_code(&c);
+        let want = MAX_STATUS_ERRORS as usize + 4; // 初次 + 8 次失敗 + 之後幾次成功
+        wait_until("腳本跑完", || calls.load(Ordering::SeqCst) >= want);
+        assert_eq!(c.phase(), Phase::Running { code });
+        assert!(
+            c.last_error()
+                .is_some_and(|e| e.contains(&format!("忙碌 {MAX_STATUS_ERRORS}"))),
+            "{:?}",
+            c.last_error()
+        );
+        c.stop();
+        assert_eq!(c.phase(), Phase::Ended);
+    }
+
+    #[test]
+    fn persistent_status_errors_fail_with_last_message() {
+        let f = scripted((1..=50).map(|i| Err(format!("掛了 {i}"))));
+        let hub = Hub::new();
+        let c = spawn_timed(hub.clone(), Source::Attach, move || Ok(f), FAST);
+        wait_until("放棄遙控", || c.is_finished());
+        // 連續第 9 次（超過 8 次）失敗時放棄，訊息是最後那次的錯誤
+        assert_eq!(
+            c.phase(),
+            Phase::Failed(format!("掛了 {}", MAX_STATUS_ERRORS + 1))
+        );
+        assert!(hub.snapshot().is_empty(), "session closed");
+    }
+
+    #[test]
+    fn errors_counted_only_when_consecutive() {
+        // 7 次失敗、1 次成功、再 7 次失敗：沒有連續超過 8 次，不會放棄
+        let mut then: Vec<_> = (1..=7).map(|i| Err(format!("忙碌 {i}"))).collect();
+        then.push(Ok(Some(PAGE1)));
+        then.extend((8..=14).map(|i| Err(format!("忙碌 {i}"))));
+        let f = scripted(then);
+        let calls = f.status_calls.clone();
+        let hub = Hub::new();
+        let mut c = spawn_timed(hub.clone(), Source::Attach, move || Ok(f), FAST);
+        let code = running_code(&c);
+        wait_until("腳本跑完", || calls.load(Ordering::SeqCst) >= 20);
+        assert_eq!(c.phase(), Phase::Running { code });
+        c.stop();
+    }
+
+    #[test]
+    fn show_ended_finishes_normally() {
+        let f = scripted([Ok(Some(PAGE1)), Ok(None)]);
+        let hub = Hub::new();
+        let c = spawn_timed(hub.clone(), Source::Attach, move || Ok(f), FAST);
+        wait_until("放映結束", || c.is_finished());
+        assert_eq!(c.phase(), Phase::Ended);
+        assert!(hub.snapshot().is_empty(), "session closed");
+        assert_eq!(c.last_error(), None);
+    }
+
+    #[test]
+    fn request_stop_does_not_block() {
+        // connect 卡住，模擬 PowerPoint 還在啟動
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let hub = Hub::new();
+        let c = spawn_timed(
+            hub.clone(),
+            Source::Attach,
+            move || {
+                let _ = wait.recv();
+                Ok(fake())
+            },
+            FAST,
+        );
+        let t = Instant::now();
+        c.request_stop();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        assert!(!c.is_finished());
+        assert_eq!(c.phase(), Phase::Starting);
+        go.send(()).unwrap();
+        wait_until("執行緒結束", || c.is_finished());
+        assert_eq!(c.phase(), Phase::Ended);
+        assert!(hub.snapshot().is_empty(), "停止後才連上，不開 Session");
+    }
+
+    #[test]
+    fn stop_gives_up_waiting_and_thread_still_cleans_up() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let hub = Hub::new();
+        let mut c = spawn_timed(
+            hub.clone(),
+            Source::Attach,
+            move || {
+                let _ = wait.recv();
+                Ok(fake())
+            },
+            FAST,
+        );
+        let t = Instant::now();
+        c.stop();
+        let waited = t.elapsed();
+        assert!(waited >= FAST.stop_wait, "{waited:?}");
+        assert!(
+            waited < FAST.stop_wait + Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert!(!c.is_finished(), "逾時就放手，不 join");
+        // 再呼叫一次（例如 Drop）不會再多等
+        let t = Instant::now();
+        c.stop();
+        assert!(t.elapsed() < Duration::from_millis(100));
+        go.send(()).unwrap();
+        wait_until("執行緒自己結束", || c.is_finished());
+        assert_eq!(c.phase(), Phase::Ended);
+        assert!(hub.snapshot().is_empty());
+    }
+
+    #[test]
+    fn last_error_records_failed_command() {
+        let mut f = fake();
+        f.fail = vec!["next"];
+        let hub = Hub::new();
+        let phone: IpAddr = [192, 168, 1, 10].into();
+        let mut c = spawn_timed(hub.clone(), Source::Attach, move || Ok(f), FAST);
+        let code = running_code(&c);
+        assert_eq!(c.last_error(), None);
+        let (_, _rx) = hub.subscribe(&code, Role::Remote, phone).unwrap();
+        hub.post_cmd(&code, json!({"t":"key","k":"ArrowRight"}), phone)
+            .unwrap();
+        wait_until("記下錯誤", || c.last_error().is_some());
+        assert_eq!(
+            c.last_error().unwrap(),
+            "指令 key ArrowRight：next 壞了",
+            "記下是哪個指令失敗"
+        );
+        // 之後的成功指令不會清掉它
+        hub.post_cmd(&code, json!({"t":"go","n":3}), phone).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(c.phase(), Phase::Running { code });
+        assert_eq!(c.last_error().unwrap(), "指令 key ArrowRight：next 壞了");
+        c.stop();
+        assert_eq!(c.phase(), Phase::Ended);
+    }
+
+    #[test]
+    fn describe_names_the_command() {
+        assert_eq!(describe(&json!({"t":"key","k":"End"})), "指令 key End");
+        assert_eq!(describe(&json!({"t":"pen","a":"down"})), "指令 pen down");
+        assert_eq!(describe(&json!({"t":"go","n":4})), "指令 go 4");
+        assert_eq!(describe(&json!({"t":"undo"})), "指令 undo");
+    }
+
+    #[test]
+    fn bridge_never_ends_the_show() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        for cmd in [
+            json!({"t":"key","k":"Escape"}),
+            json!({"t":"key","k":"End"}),
+            json!({"t":"blank","m":""}),
+            json!({"t":"clear"}),
+        ] {
+            b.handle(&mut api, &cmd).unwrap();
+        }
+        b.tick(&mut api).unwrap();
+        assert!(!api.log.iter().any(|l| l == "end"), "{:?}", api.log);
     }
 }
