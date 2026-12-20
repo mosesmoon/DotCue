@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use dotcue::hub::Hub;
 use dotcue::net::{Library, Served};
+use dotcue::overlay;
+use dotcue::pointer;
 use dotcue::ppt::{self, Phase, Source};
 use dotcue::server::{self, Config};
 
@@ -63,6 +65,14 @@ fn print_phone_hint(running: &server::Running, code: Option<&str>) {
     for url in &urls[1..] {
         println!("            {url}");
     }
+    // 體感（陀螺儀）遙控要 HTTPS 才讀得到感測器
+    match running.lan_https_urls(&format!("/remote{hash}")).first() {
+        Some(url) => {
+            println!("  體感遙控（加密連線）：{url}");
+            println!("  手機第一次會出現憑證警告，請選擇繼續。");
+        }
+        None => println!("  體感遙控：無法開啟加密連線。"),
+    }
     if let Some(code) = code {
         println!("  配對碼：  {code}");
         println!();
@@ -82,7 +92,27 @@ fn terminal_qr(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 依 `--overlay` 開啟 HTML 簡報的覆蓋層指標（螢幕編號從 1 起算）。
+fn enable_overlay(number: usize) {
+    if !overlay::available() {
+        println!("這個平台不支援覆蓋層指標");
+        return;
+    }
+    let count = overlay::monitors().len();
+    let index = if number <= count {
+        number - 1
+    } else {
+        println!("找不到螢幕 {number}（目前有 {count} 個螢幕），改用螢幕 1。");
+        0
+    };
+    pointer::set_html_overlay(Some(index));
+    println!("HTML 簡報的雷射筆使用覆蓋層（螢幕 {}）", index + 1);
+}
+
 fn serve(files: Vec<PathBuf>, options: &cli::Options) -> ExitCode {
+    if let Some(number) = options.overlay {
+        enable_overlay(number);
+    }
     let (_hub, library, running) = match start(options) {
         Ok(ok) => ok,
         Err(e) => return fail(&e),

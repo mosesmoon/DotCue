@@ -20,6 +20,9 @@ DotCue：用手機遙控 HTML 簡報和 PowerPoint 放映
   --local          只讓這台電腦連線（手機無法遙控，測試用）
   --folder         也開放 HTML 簡報同資料夾裡的檔案（簡報引用旁邊的圖片、影片時）
   --no-browser     不要自動打開瀏覽器
+  --overlay [編號]  只用於 --serve：HTML 簡報的雷射筆改由 DotCue 用覆蓋層畫在螢幕上（Windows）
+                   編號從 1 起算，省略就是主螢幕；後面接的是檔名或其他選項時不會被當成編號
+                   搭配其他模式會報錯；不支援的平台會提示並照常執行（不開啟覆蓋層）
 
 手機和電腦要連同一個 Wi‑Fi。在 HTML 簡報裡按 M 會顯示 QR Code。
 ";
@@ -46,6 +49,8 @@ pub struct Options {
     pub local: bool,
     pub folder: bool,
     pub browser: bool,
+    /// HTML 簡報使用覆蓋層指標的螢幕編號（從 1 起算）；`None` 為不使用。
+    pub overlay: Option<usize>,
 }
 
 impl Default for Options {
@@ -55,6 +60,7 @@ impl Default for Options {
             local: false,
             folder: false,
             browser: true,
+            overlay: None,
         }
     }
 }
@@ -84,7 +90,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut mode = Mode::Gui;
     let mut options = Options::default();
     let mut files = Vec::new();
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
         let s = arg.to_string_lossy();
         // macOS 從 Finder 開啟時會帶 -psn_ 參數
@@ -100,6 +106,19 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             "--local" => options.local = true,
             "--folder" => options.folder = true,
             "--no-browser" => options.browser = false,
+            "--overlay" => {
+                // 下一個參數不是選項、也不是簡報檔時，才當作螢幕編號
+                let takes_number = it.peek().is_some_and(|next| {
+                    let t = next.to_string_lossy();
+                    !t.starts_with("--") && deck_kind(Path::new(next)).is_none()
+                });
+                options.overlay = Some(if takes_number {
+                    let v = it.next().map(|v| v.to_string_lossy().into_owned());
+                    parse_monitor_number(v.as_deref().unwrap_or_default())?
+                } else {
+                    1
+                });
+            }
             "--port" => {
                 let v = it.next().ok_or("--port 後面要接埠號")?;
                 options.port = v
@@ -110,6 +129,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             _ if s.starts_with("--") => return Err(format!("不認得的選項：{s}")),
             _ => files.push(PathBuf::from(arg)),
         }
+    }
+    if options.overlay.is_some() && mode != Mode::Serve {
+        return Err("--overlay 只能搭配 --serve 使用".into());
     }
     match mode {
         Mode::Gui => Ok(Command::Gui(files)),
@@ -133,6 +155,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         },
         Mode::Attach if files.is_empty() => Ok(Command::PowerPoint(None, options)),
         Mode::Attach => Err("--attach 不需要檔案".into()),
+    }
+}
+
+/// 螢幕編號從 1 起算；0、負數、小數、非數字都不接受。
+fn parse_monitor_number(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("螢幕編號不正確：{text}（要從 1 起算的整數）")),
     }
 }
 
@@ -173,13 +203,74 @@ mod tests {
                 port: 9000,
                 local: true,
                 folder: true,
-                browser: false
+                browser: false,
+                overlay: None
             }
         );
         assert!(parse(&args(&["--serve"])).is_err());
         assert!(parse(&args(&["--serve", "a.pptx"])).is_err());
         assert!(parse(&args(&["--serve", "a.html", "--port", "x"])).is_err());
         assert!(parse(&args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn overlay_option() {
+        let overlay = |list: &[&str]| match parse(&args(list)) {
+            Ok(Command::Serve(files, o)) => Ok((files, o.overlay)),
+            Ok(other) => panic!("不是 Serve：{other:?}"),
+            Err(e) => Err(e),
+        };
+        let deck = vec![PathBuf::from("a.html")];
+        // 沒有 --overlay：不使用
+        assert_eq!(overlay(&["--serve", "a.html"]), Ok((deck.clone(), None)));
+        // 有編號
+        assert_eq!(
+            overlay(&["--serve", "--overlay", "2", "a.html"]),
+            Ok((deck.clone(), Some(2)))
+        );
+        assert_eq!(
+            overlay(&["--serve", "a.html", "--overlay", "12"]),
+            Ok((deck.clone(), Some(12)))
+        );
+        // 沒編號：主螢幕（1）；後面接檔名或其他選項時，不把它們吃成編號
+        assert_eq!(
+            overlay(&["--serve", "--overlay", "a.html"]),
+            Ok((deck.clone(), Some(1)))
+        );
+        assert_eq!(
+            overlay(&["--serve", "a.html", "--overlay"]),
+            Ok((deck.clone(), Some(1)))
+        );
+        assert_eq!(
+            overlay(&["--serve", "--overlay", "--local", "a.html"]),
+            Ok((deck.clone(), Some(1)))
+        );
+        // 檔名長得像數字也不會被吃掉
+        assert_eq!(
+            overlay(&["--serve", "--overlay", "2.html"]),
+            Ok((vec![PathBuf::from("2.html")], Some(1)))
+        );
+        // 0、負數、小數、非數字都要報錯
+        for bad in ["0", "-1", "1.5", "abc", "99999999999999999999999"] {
+            let r = overlay(&["--serve", "--overlay", bad, "a.html"]);
+            assert!(r.is_err_and(|e| e.contains("螢幕編號")), "{bad}");
+        }
+        // 只能搭配 --serve
+        for list in [
+            &["--overlay"][..],
+            &["--overlay", "a.html"],
+            &["--attach", "--overlay"],
+            &["--powerpoint", "q.pptx", "--overlay", "1"],
+            &["--ppt-check", "--overlay"],
+        ] {
+            let r = parse(&args(list));
+            assert!(r.is_err_and(|e| e.contains("--serve")), "{list:?}");
+        }
+        // 最後一個模式旗標為準
+        assert!(parse(&args(&["--overlay", "--serve", "a.html"])).is_ok());
+        assert!(parse(&args(&["--serve", "a.html", "--overlay", "--attach"])).is_err());
+        // 說明裡有寫
+        assert!(USAGE.contains("--overlay"));
     }
 
     #[test]

@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
+use eframe::egui::{self, Color32, PopupCloseBehavior, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
 use dotcue::hub::{Hub, Kind, SessionInfo};
 use dotcue::net::{Library, Served, lan_ips};
 use dotcue::ppt::{self, Controller, Phase, Source};
 use dotcue::server::{self, Config, Running};
+use dotcue::{overlay, pointer};
 
 use crate::cli::{DeckKind, deck_kind};
 use crate::fonts;
@@ -20,12 +22,27 @@ use crate::fonts;
 const SETTINGS_KEY: &str = "dotcue";
 const THEME_KEY: &str = "theme";
 
+/// 請求停止後，最多等這麼久才不再因為它擋住新的一場（背景執行緒卡在 PowerPoint 時）。
+const STOP_PATIENCE: Duration = Duration::from_secs(15);
+/// 放映等了這麼久還沒有手機連線，就顯示連線疑難提示。
+const HELP_AFTER: Duration = Duration::from_secs(30);
+/// PowerPoint 狀態列的錯誤訊息最多顯示幾個字，完整內容放在提示框。
+const ERROR_CHARS: usize = 60;
+
+const KICK_TIP: &str = "請這支手機離開；它重新掃描可以再連線。要徹底擋掉請用封鎖";
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     port: u16,
     lan: bool,
     open_browser: bool,
     decks: Vec<SavedDeck>,
+    /// HTML 簡報是否使用覆蓋層指標（舊設定檔沒有這個欄位，預設關閉）。
+    #[serde(default)]
+    html_overlay: bool,
+    /// 覆蓋層用的螢幕索引（從 0 起算；舊設定檔沒有這個欄位，預設為主螢幕）。
+    #[serde(default)]
+    overlay_monitor: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,11 +80,25 @@ enum Action {
     OpenHtml(usize),
     StartPpt(Source),
     StopPpt,
+    SetOverlay(bool, usize),
     Kick(u64),
     Block(IpAddr),
     Unblock(IpAddr),
     Select(String),
     Copy(String),
+}
+
+/// 已要求停止、等背景執行緒收尾的 PowerPoint 遙控。
+struct Stopping {
+    controller: Controller,
+    since: Instant,
+}
+
+/// 一場放映從被管理視窗看到以來的連線狀況（用來判斷要不要顯示連線疑難提示）。
+struct Waiting {
+    since: Instant,
+    /// 曾經有手機連上。
+    connected: bool,
 }
 
 pub struct DotCue {
@@ -78,9 +109,24 @@ pub struct DotCue {
     config: Config,
     /// 設定選單裡正在編輯、還沒套用的埠號。
     port_edit: u16,
+    /// 設定選單裡正在編輯、還沒套用的「開放給同一個 Wi‑Fi」。
+    lan_edit: bool,
     open_browser: bool,
+    /// HTML 簡報使用覆蓋層指標。
+    html_overlay: bool,
+    /// 覆蓋層用的螢幕索引（從 0 起算）。
+    overlay_monitor: usize,
+    /// 覆蓋層是否可用（第一次用到才查，之後沿用）。
+    overlay_ok: Option<bool>,
     decks: Vec<Deck>,
     ppt: Option<Controller>,
+    /// 停止中的 PowerPoint 遙控；收尾完成（`is_finished`）才丟掉，介面不等它。
+    stopping: Vec<Stopping>,
+    /// 等舊的停止完成後才開始的下一場。
+    pending_ppt: Option<Source>,
+    /// 已經自動選取過的 PowerPoint 配對碼（每一場只自動選一次）。
+    ppt_selected: Option<String>,
+    waiting: HashMap<String, Waiting>,
     selected: Option<String>,
     qr_cache: HashMap<String, (usize, Vec<bool>)>,
     notice: Option<(String, bool, Instant)>,
@@ -130,16 +176,26 @@ impl DotCue {
             port: saved.as_ref().map_or(server::DEFAULT_PORT, |s| s.port),
             lan: saved.as_ref().is_none_or(|s| s.lan),
         };
+        let html_overlay = saved.as_ref().is_some_and(|s| s.html_overlay);
+        let overlay_monitor = saved.as_ref().map_or(0, |s| s.overlay_monitor);
         let mut app = DotCue {
             hub,
             library: Arc::new(Library::default()),
             server: None,
             server_error: None,
             port_edit: config.port,
+            lan_edit: config.lan,
             config,
             open_browser: saved.as_ref().is_none_or(|s| s.open_browser),
+            html_overlay,
+            overlay_monitor,
+            overlay_ok: None,
             decks: Vec::new(),
             ppt: None,
+            stopping: Vec::new(),
+            pending_ppt: None,
+            ppt_selected: None,
+            waiting: HashMap::new(),
             selected: None,
             qr_cache: HashMap::new(),
             notice: None,
@@ -152,9 +208,88 @@ impl DotCue {
                 }
             }
         }
+        app.apply_overlay();
         app.start_server();
         app.add_files(files);
         app
+    }
+
+    /// 覆蓋層是否可用。第一次呼叫才會問（Windows 上會建立覆蓋層視窗），之後沿用。
+    fn overlay_ok(&mut self) -> bool {
+        *self.overlay_ok.get_or_insert_with(overlay::available)
+    }
+
+    /// 把「HTML 簡報使用覆蓋層」的設定交給 `pointer`。
+    fn apply_overlay(&mut self) {
+        let ok = self.html_overlay && self.overlay_ok();
+        let count = if ok { overlay::monitors().len() } else { 0 };
+        pointer::set_html_overlay(overlay_target(
+            self.html_overlay,
+            ok,
+            self.overlay_monitor,
+            count,
+        ));
+    }
+
+    /// 要求目前的 PowerPoint 遙控停止，移到「停止中」清單，不在介面執行緒上等。
+    fn retire_ppt(&mut self) {
+        if let Some(c) = self.ppt.take() {
+            c.request_stop();
+            self.stopping.push(Stopping {
+                controller: c,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// 還有停止中的遙控擋著新的一場（卡太久的不算）。
+    fn stop_blocks(&self) -> bool {
+        self.stopping
+            .iter()
+            .any(|s| s.since.elapsed() < STOP_PATIENCE)
+    }
+
+    /// 介面上要顯示「正在停止…」、停用放映按鈕。
+    fn is_stopping(&self) -> bool {
+        self.pending_ppt.is_some() || self.stop_blocks()
+    }
+
+    /// 每個畫面更新：丟掉收尾完成的遙控、啟動等著的下一場、自動選取新的放映。
+    fn tick_ppt(&mut self) {
+        // 丟掉的都已經結束，Drop 裡的 stop() 不會等
+        self.stopping.retain(|s| !s.controller.is_finished());
+        if !self.stop_blocks()
+            && let Some(source) = self.pending_ppt.take()
+            && self.server.is_some()
+        {
+            self.ppt_selected = None;
+            self.ppt = Some(ppt::spawn(self.hub.clone(), source));
+        }
+        if let Some(c) = &self.ppt
+            && let Phase::Running { code } = c.phase()
+            && self.ppt_selected.as_deref() != Some(code.as_str())
+        {
+            self.selected = Some(code.clone());
+            self.ppt_selected = Some(code);
+        }
+    }
+
+    /// 記錄每場放映的等待時間與是否有手機連上過，並清掉已經消失的放映。
+    fn track_waiting(&mut self, list: &[SessionInfo]) {
+        self.waiting
+            .retain(|code, _| list.iter().any(|s| &s.code == code));
+        for s in list {
+            let w = self
+                .waiting
+                .entry(s.code.clone())
+                .or_insert_with(|| Waiting {
+                    since: Instant::now(),
+                    connected: false,
+                });
+            if s.remotes().next().is_some() {
+                w.connected = true;
+            }
+        }
     }
 
     fn note(&mut self, text: impl Into<String>, error: bool) {
@@ -231,9 +366,8 @@ impl DotCue {
         match action {
             Action::StartServer => self.start_server(),
             Action::StopServer => {
-                if let Some(mut c) = self.ppt.take() {
-                    c.stop();
-                }
+                self.pending_ppt = None;
+                self.retire_ppt();
                 if let Some(s) = self.server.take() {
                     s.stop();
                 }
@@ -255,13 +389,12 @@ impl DotCue {
             Action::Remove(i) => {
                 let deck = self.decks.remove(i);
                 self.library.remove(&deck.path);
-                if self
-                    .ppt
-                    .as_ref()
-                    .is_some_and(|c| c.source == Source::Open(deck.path.clone()))
-                    && let Some(mut c) = self.ppt.take()
-                {
-                    c.stop();
+                let source = Source::Open(deck.path.clone());
+                if self.pending_ppt.as_ref() == Some(&source) {
+                    self.pending_ppt = None;
+                }
+                if self.ppt.as_ref().is_some_and(|c| c.source == source) {
+                    self.retire_ppt();
                 }
             }
             Action::SetFolder(i, folder) => {
@@ -281,15 +414,26 @@ impl DotCue {
                 }
             }
             Action::StartPpt(source) => {
-                if let Some(mut c) = self.ppt.take() {
-                    c.stop();
+                if self.is_stopping() {
+                    return;
                 }
-                self.ppt = Some(ppt::spawn(self.hub.clone(), source));
+                if let Some(c) = self.ppt.as_ref().filter(|c| c.is_active()) {
+                    let msg = stopped_notice(&c.source);
+                    self.note(msg, false);
+                }
+                self.retire_ppt();
+                // 舊的收尾完成之後才開始新的一場，兩邊不會同時動 PowerPoint
+                self.pending_ppt = Some(source);
+                self.tick_ppt();
             }
             Action::StopPpt => {
-                if let Some(mut c) = self.ppt.take() {
-                    c.stop();
-                }
+                self.pending_ppt = None;
+                self.retire_ppt();
+            }
+            Action::SetOverlay(on, monitor) => {
+                self.html_overlay = on;
+                self.overlay_monitor = monitor;
+                self.apply_overlay();
             }
             Action::Kick(id) => self.hub.kick(id),
             Action::Block(ip) => {
@@ -330,6 +474,8 @@ impl DotCue {
             port: self.config.port,
             lan: self.config.lan,
             open_browser: self.open_browser,
+            html_overlay: self.html_overlay,
+            overlay_monitor: self.overlay_monitor,
             decks: self
                 .decks
                 .iter()
@@ -379,11 +525,26 @@ impl DotCue {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("⚙ 設定", |ui| self.settings_menu(ui, actions));
+                // 設定選單要編輯好幾個值再按「套用」，所以點選單內部時不要自動關閉
+                MenuButton::new("⚙ 設定")
+                    .config(
+                        MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside),
+                    )
+                    .ui(ui, |ui| self.settings_menu(ui, actions));
                 ui.separator();
                 theme_switch(ui);
             });
         });
+        if let Some(s) = &self.server
+            && let Some((text, warn)) = remote_motion_status(s.lan, s.https_port)
+        {
+            let text = RichText::new(text).small();
+            ui.label(if warn {
+                text.color(ui.visuals().warn_fg_color)
+            } else {
+                text.weak()
+            });
+        }
     }
 
     fn settings_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -392,12 +553,11 @@ impl DotCue {
             ui.label("埠號");
             ui.add(egui::DragValue::new(&mut self.port_edit).range(1024..=65535));
         });
-        ui.checkbox(&mut self.config.lan, "開放給同一個 Wi‑Fi 的手機")
-            .on_hover_text("關閉後只有這台電腦連得到，手機無法遙控");
+        ui.checkbox(&mut self.lan_edit, "開放給同一個 Wi‑Fi 的手機")
+            .on_hover_text("關閉後只有這台電腦連得到，手機無法遙控。按「套用」才會生效");
         ui.checkbox(&mut self.open_browser, "加入 HTML 簡報後自動用瀏覽器打開");
-        let running = self.server.as_ref().map(|s| (s.port, s.lan));
-        let pending = running.is_some_and(|(_, lan)| lan != self.config.lan)
-            || self.port_edit != self.config.port;
+        self.overlay_settings(ui, actions);
+        let pending = self.lan_edit != self.config.lan || self.port_edit != self.config.port;
         ui.add_space(4.0);
         if ui
             .add_enabled(
@@ -408,9 +568,59 @@ impl DotCue {
             .clicked()
         {
             self.config.port = self.port_edit;
+            self.config.lan = self.lan_edit;
             actions.push(Action::StartServer);
             ui.close();
         }
+    }
+
+    /// 「HTML 簡報使用覆蓋層指標」與螢幕選擇；變更立刻生效並存檔。
+    fn overlay_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.separator();
+        let ok = self.overlay_ok();
+        let monitors = if ok { overlay::monitors() } else { Vec::new() };
+        let current = effective_monitor(self.overlay_monitor, monitors.len());
+        let (on, monitor) = (self.html_overlay, self.overlay_monitor);
+        ui.add_enabled_ui(ok, |ui| {
+            let mut checked = on && ok;
+            if ui
+                .checkbox(&mut checked, "HTML 簡報使用覆蓋層指標")
+                .on_hover_text(
+                    "手機的雷射筆由 DotCue 直接畫在螢幕上，不經過瀏覽器（只用於本機的 HTML 簡報）",
+                )
+                .changed()
+            {
+                actions.push(Action::SetOverlay(checked, monitor));
+            }
+            ui.add_enabled_ui(on && ok, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("螢幕");
+                    let text = monitors.get(current).map_or_else(
+                        || "（找不到螢幕）".to_owned(),
+                        |m| monitor_label(current, m.primary, m.rect.w, m.rect.h),
+                    );
+                    egui::ComboBox::from_id_salt("overlay_monitor")
+                        .selected_text(text)
+                        .show_ui(ui, |ui| {
+                            for (i, m) in monitors.iter().enumerate() {
+                                let label = monitor_label(i, m.primary, m.rect.w, m.rect.h);
+                                if ui.selectable_label(i == current, label).clicked() {
+                                    actions.push(Action::SetOverlay(on, i));
+                                }
+                            }
+                        });
+                });
+            });
+        });
+        let note = if ok {
+            "瀏覽器全螢幕時位置最準"
+        } else if cfg!(windows) {
+            "無法建立覆蓋層視窗，這個功能暫時用不了"
+        } else {
+            "只支援 Windows"
+        };
+        ui.label(RichText::new(note).small().weak());
+        ui.separator();
     }
 
     fn deck_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -433,6 +643,7 @@ impl DotCue {
             .filter(|c| c.is_active())
             .map(|c| c.source.clone());
         let server_up = self.server.is_some();
+        let stopping = self.is_stopping();
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 110.0).show(ui, |ui| {
             if self.decks.is_empty() {
                 ui.label(RichText::new("還沒有簡報。").weak());
@@ -485,13 +696,12 @@ impl DotCue {
                                         actions.push(Action::StopPpt);
                                     }
                                 } else if ui
-                                    .add_enabled(server_up && ppt::SUPPORTED, egui::Button::new("放映"))
+                                    .add_enabled(
+                                        server_up && ppt::SUPPORTED && !stopping,
+                                        egui::Button::new("放映"),
+                                    )
                                     .on_hover_text("用 PowerPoint 打開並開始放映")
-                                    .on_disabled_hover_text(if ppt::SUPPORTED {
-                                        "請先啟動伺服器"
-                                    } else {
-                                        "PowerPoint 遙控只支援 Windows"
-                                    })
+                                    .on_disabled_hover_text(unavailable_tip(server_up, stopping))
                                     .clicked()
                                 {
                                     actions.push(Action::StartPpt(Source::Open(deck.path.clone())));
@@ -515,21 +725,27 @@ impl DotCue {
             }
         } else if ui
             .add_enabled(
-                server_up && ppt::SUPPORTED,
+                server_up && ppt::SUPPORTED && !stopping,
                 egui::Button::new("📊 接手 PowerPoint 目前的放映"),
             )
             .on_hover_text("PowerPoint 已經在放映時，直接用手機遙控它")
-            .on_disabled_hover_text(if ppt::SUPPORTED {
-                "請先啟動伺服器"
-            } else {
-                "PowerPoint 遙控只支援 Windows"
-            })
+            .on_disabled_hover_text(unavailable_tip(server_up, stopping))
             .clicked()
         {
             actions.push(Action::StartPpt(Source::Attach));
         }
-        if let Some(c) = &self.ppt {
-            match c.phase() {
+        if stopping {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("正在停止…");
+            });
+        } else if let Some(c) = &self.ppt {
+            let phase = c.phase();
+            let failure = match &phase {
+                Phase::Failed(e) => Some(e.clone()),
+                _ => None,
+            };
+            match phase {
                 Phase::Starting => {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -543,8 +759,13 @@ impl DotCue {
                     ui.label(RichText::new("PowerPoint 放映已結束").weak());
                 }
                 Phase::Failed(e) => {
-                    ui.label(RichText::new(e).color(ui.visuals().error_fg_color));
+                    long_label(ui, "", &e, ui.visuals().error_fg_color);
                 }
+            }
+            if let Some(e) = c.last_error()
+                && failure.as_ref() != Some(&e)
+            {
+                long_label(ui, "最近的錯誤：", &e, ui.visuals().warn_fg_color);
             }
         }
     }
@@ -573,6 +794,7 @@ impl DotCue {
             self.selected = list.first().map(|s| s.code.clone());
         }
 
+        self.track_waiting(&list);
         if list.is_empty() {
             self.getting_started(ui, lan);
             return;
@@ -688,6 +910,21 @@ impl DotCue {
                     }
                 });
             }
+            if self
+                .waiting
+                .get(&s.code)
+                .is_some_and(|w| show_connect_help(lan, w.since.elapsed(), w.connected))
+            {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(connect_help_text(cfg!(windows)))
+                            .small()
+                            .weak(),
+                    )
+                    .wrap(),
+                );
+            }
         });
     }
 
@@ -738,6 +975,7 @@ impl eframe::App for DotCue {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
+        self.tick_ppt();
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -779,6 +1017,7 @@ impl eframe::App for DotCue {
                     | Action::AddDialog(_)
                     | Action::Remove(_)
                     | Action::SetFolder(..)
+                    | Action::SetOverlay(..)
                     | Action::StartServer
             );
             self.apply(&ctx, action);
@@ -802,8 +1041,13 @@ impl eframe::App for DotCue {
             storage.flush();
             self.saved_theme = theme;
         }
-        // PowerPoint 的狀態和手機的連線時間要定時更新
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // PowerPoint 的狀態和手機的連線時間要定時更新；停止中要更常看，狀態才跟得上
+        let fast = self.is_stopping()
+            || self
+                .ppt
+                .as_ref()
+                .is_some_and(|c| c.phase() == Phase::Starting);
+        ctx.request_repaint_after(Duration::from_millis(if fast { 100 } else { 1000 }));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -812,8 +1056,13 @@ impl eframe::App for DotCue {
     }
 
     fn on_exit(&mut self) {
+        // 視窗關閉時才會等：讓背景執行緒把收尾做完
+        self.pending_ppt = None;
         if let Some(mut c) = self.ppt.take() {
             c.stop();
+        }
+        for mut s in self.stopping.drain(..) {
+            s.controller.stop();
         }
         if let Some(s) = self.server.take() {
             s.stop();
@@ -876,11 +1125,7 @@ fn session_card(ui: &mut Ui, s: &SessionInfo, selected: bool, actions: &mut Vec<
                         {
                             actions.push(Action::Block(c.ip));
                         }
-                        if ui
-                            .button("中斷")
-                            .on_hover_text("中斷這支手機（它可以重新掃描連線）")
-                            .clicked()
-                        {
+                        if ui.button("中斷").on_hover_text(KICK_TIP).clicked() {
                             actions.push(Action::Kick(c.id));
                         }
                     });
@@ -903,6 +1148,99 @@ fn since(t: SystemTime) -> String {
         60..3600 => format!("連線 {} 分鐘", secs / 60),
         _ => format!("連線 {} 小時 {} 分", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// 長訊息的單行顯示：截斷後放進標籤，完整內容放在滑鼠停留的提示框。
+fn long_label(ui: &mut Ui, prefix: &str, text: &str, color: Color32) {
+    let short = format!("{prefix}{}", shorten(text, ERROR_CHARS));
+    ui.add(egui::Label::new(RichText::new(short).color(color)).wrap())
+        .on_hover_text(text);
+}
+
+/// PowerPoint 按鈕停用時的說明。
+fn unavailable_tip(server_up: bool, stopping: bool) -> &'static str {
+    if !ppt::SUPPORTED {
+        "PowerPoint 遙控只支援 Windows"
+    } else if stopping {
+        "正在停止上一場遙控，請稍候"
+    } else if !server_up {
+        "請先啟動伺服器"
+    } else {
+        ""
+    }
+}
+
+/// 把訊息壓成一行並截斷到 `max` 個字（以字元計，不是位元組），超過的用「…」代替。
+fn shorten(text: &str, max: usize) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= max {
+        return one_line;
+    }
+    let mut out: String = one_line.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// 換成另一場 PowerPoint 時，提示列告知前一場已停止遙控。
+fn stopped_notice(source: &Source) -> String {
+    match source {
+        Source::Open(path) => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            format!("已停止遙控「{name}」")
+        }
+        Source::Attach => "已停止遙控目前的 PowerPoint 放映".to_owned(),
+    }
+}
+
+/// 體感（HTTPS）遙控的狀態文字，以及是否要用警告色。只開本機時不顯示。
+fn remote_motion_status(lan: bool, https_port: Option<u16>) -> Option<(String, bool)> {
+    match https_port {
+        Some(port) => Some((format!("體感遙控：已開啟（埠 {port}）"), false)),
+        None if lan => Some(("體感遙控：無法開啟加密連線".to_owned(), true)),
+        None => None,
+    }
+}
+
+/// 螢幕下拉選單的文字，例如「螢幕 1（主螢幕）3840×2160」。`index` 從 0 起算。
+fn monitor_label(index: usize, primary: bool, width: i32, height: i32) -> String {
+    let main = if primary { "（主螢幕）" } else { " " };
+    format!("螢幕 {}{main}{width}×{height}", index + 1)
+}
+
+/// 設定檔存的螢幕索引超出目前的螢幕數時，改用第 0 個（主螢幕）。
+fn effective_monitor(index: usize, count: usize) -> usize {
+    if index < count { index } else { 0 }
+}
+
+/// 要交給 `pointer::set_html_overlay` 的值：關閉或不支援為 `None`。
+fn overlay_target(enabled: bool, available: bool, index: usize, count: usize) -> Option<usize> {
+    (enabled && available).then(|| effective_monitor(index, count))
+}
+
+/// 要不要顯示連線疑難提示：開放區域網路、放映等了一陣子還沒有手機連上過。
+fn show_connect_help(lan: bool, waited: Duration, connected: bool) -> bool {
+    lan && !connected && waited >= HELP_AFTER
+}
+
+/// 連線疑難提示。防火牆那一點只有 Windows 有。
+fn connect_help_text(windows: bool) -> String {
+    let mut steps = vec![
+        "確認手機和電腦連同一個 Wi‑Fi（手機請關閉 VPN）",
+        "把電腦的 Wi‑Fi 中斷再重新連線",
+    ];
+    if windows {
+        steps.push("在 Windows 防火牆允許 DotCue（私人網路）");
+    }
+    steps.push("仍然不行時，可改用手機熱點");
+    let numbered: String = steps
+        .iter()
+        .zip(['①', '②', '③', '④'])
+        .map(|(step, mark)| format!("{mark}{step}"))
+        .collect();
+    format!("手機打不開？{numbered}")
 }
 
 /// 「123456」顯示成「123 456」，比較好念。
@@ -967,6 +1305,118 @@ mod tests {
             assert_eq!(theme_from_str(theme_to_str(t)), Some(t));
         }
         assert_eq!(theme_from_str("x"), None);
+    }
+
+    #[test]
+    fn shorten_counts_chars_not_bytes() {
+        assert_eq!(shorten("短訊息", 10), "短訊息");
+        assert_eq!(shorten("一二三四五六七八九十", 10), "一二三四五六七八九十");
+        assert_eq!(shorten("一二三四五六七八九十甲", 10), "一二三四五六七八九…");
+        assert_eq!(shorten("abcdef", 4), "abc…");
+        // 換行與連續空白壓成一個空格
+        assert_eq!(shorten("第一行\r\n  第二行\n", 20), "第一行 第二行");
+        assert_eq!(shorten("", 5), "");
+        assert_eq!(shorten("abc", 0), "…");
+    }
+
+    #[test]
+    fn notice_names_the_stopped_show() {
+        assert_eq!(
+            stopped_notice(&Source::Open(PathBuf::from("D:/簡報/季報.pptx"))),
+            "已停止遙控「季報.pptx」"
+        );
+        assert_eq!(
+            stopped_notice(&Source::Attach),
+            "已停止遙控目前的 PowerPoint 放映"
+        );
+    }
+
+    #[test]
+    fn motion_status_text() {
+        assert_eq!(
+            remote_motion_status(true, Some(8766)),
+            Some(("體感遙控：已開啟（埠 8766）".to_owned(), false))
+        );
+        assert_eq!(
+            remote_motion_status(true, None),
+            Some(("體感遙控：無法開啟加密連線".to_owned(), true))
+        );
+        assert_eq!(remote_motion_status(false, None), None);
+    }
+
+    #[test]
+    fn monitor_options() {
+        assert_eq!(
+            monitor_label(0, true, 3840, 2160),
+            "螢幕 1（主螢幕）3840×2160"
+        );
+        assert_eq!(monitor_label(1, false, 1920, 1080), "螢幕 2 1920×1080");
+        assert_eq!(effective_monitor(1, 2), 1);
+        assert_eq!(effective_monitor(2, 2), 0);
+        assert_eq!(effective_monitor(5, 0), 0);
+        assert_eq!(overlay_target(true, true, 1, 2), Some(1));
+        assert_eq!(overlay_target(true, true, 3, 2), Some(0));
+        assert_eq!(overlay_target(false, true, 1, 2), None);
+        assert_eq!(overlay_target(true, false, 1, 2), None);
+    }
+
+    #[test]
+    fn connect_help_rules() {
+        let s = Duration::from_secs;
+        assert!(!show_connect_help(true, s(29), false));
+        assert!(show_connect_help(true, s(30), false));
+        assert!(show_connect_help(true, s(600), false));
+        // 有手機連上過、或只開本機都不顯示
+        assert!(!show_connect_help(true, s(60), true));
+        assert!(!show_connect_help(false, s(60), false));
+    }
+
+    #[test]
+    fn connect_help_wording() {
+        let win = connect_help_text(true);
+        assert!(win.starts_with("手機打不開？①確認手機和電腦連同一個 Wi‑Fi（手機請關閉 VPN）②"));
+        assert!(
+            win.contains("③在 Windows 防火牆允許 DotCue（私人網路）④仍然不行時，可改用手機熱點")
+        );
+        // 不是 Windows：沒有防火牆那一點，編號接續
+        let other = connect_help_text(false);
+        assert!(!other.contains("防火牆"));
+        assert!(other.contains("②把電腦的 Wi‑Fi 中斷再重新連線③仍然不行時，可改用手機熱點"));
+        assert!(!other.contains('④'));
+    }
+
+    #[test]
+    fn kick_tip_matches_behavior() {
+        assert!(KICK_TIP.contains("重新掃描可以再連線"));
+        assert!(KICK_TIP.contains("封鎖"));
+    }
+
+    #[test]
+    fn old_settings_without_overlay_fields() {
+        let old = r#"{"port":9000,"lan":false,"open_browser":true,"decks":[{"path":"a.html"}]}"#;
+        let saved: Saved = serde_json::from_str(old).expect("舊設定檔要讀得進來");
+        assert_eq!(saved.port, 9000);
+        assert!(!saved.lan);
+        assert!(!saved.html_overlay);
+        assert_eq!(saved.overlay_monitor, 0);
+        assert_eq!(saved.decks.len(), 1);
+    }
+
+    #[test]
+    fn overlay_settings_round_trip() {
+        let saved = Saved {
+            port: 8765,
+            lan: true,
+            open_browser: false,
+            decks: Vec::new(),
+            html_overlay: true,
+            overlay_monitor: 2,
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Saved = serde_json::from_str(&json).unwrap();
+        assert!(back.html_overlay);
+        assert_eq!(back.overlay_monitor, 2);
+        assert!(!back.open_browser);
     }
 
     #[test]
