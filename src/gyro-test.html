@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DotCue 陀螺儀測試</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: #14161a; color: #e8eaed; font: 18px/1.5 -apple-system, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  h1 { font-size: 24px; margin: 0 0 12px; }
+  .row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #2a2d33; }
+  .ok { color: #4ade80; }
+  .bad { color: #f87171; }
+  button { width: 100%; margin: 16px 0; padding: 20px; font-size: 26px; font-weight: bold; border: 0; border-radius: 14px; background: #3b82f6; color: #fff; }
+  button:disabled { background: #444; }
+  #verdict { margin: 8px 0 16px; padding: 18px; border-radius: 14px; font-size: 28px; font-weight: bold; text-align: center; background: #23262b; }
+  #verdict.pass { background: #166534; color: #fff; }
+  #verdict.fail { background: #991b1b; color: #fff; }
+  #hint { text-align: center; color: #9aa0a6; }
+  .num { font-variant-numeric: tabular-nums; font-size: 22px; }
+  small { display: block; margin-top: 18px; color: #7d828a; font-size: 12px; word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>陀螺儀測試</h1>
+
+<div class="row"><span>安全連線（isSecureContext）</span><b id="secure">-</b></div>
+<div class="row"><span>DeviceMotionEvent</span><b id="hasMotion">-</b></div>
+<div class="row"><span>DeviceOrientationEvent</span><b id="hasOrient">-</b></div>
+<div class="row"><span>權限</span><b id="perm">尚未要求</b></div>
+
+<button id="start" type="button">開始測試</button>
+<div id="hint">按下後請拿著手機轉動幾下</div>
+<div id="verdict">尚未測試</div>
+
+<div class="row"><span>alpha（°/s）</span><b class="num" id="ra">-</b></div>
+<div class="row"><span>beta（°/s）</span><b class="num" id="rb">-</b></div>
+<div class="row"><span>gamma（°/s）</span><b class="num" id="rg">-</b></div>
+<div class="row"><span>事件數</span><b class="num" id="count">0</b></div>
+<div class="row"><span>頻率（Hz）</span><b class="num" id="hz">-</b></div>
+
+<small id="ua"></small>
+<small id="href"></small>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var secure = window.isSecureContext === true;
+  var hasMotion = typeof window.DeviceMotionEvent !== "undefined";
+  var hasOrient = typeof window.DeviceOrientationEvent !== "undefined";
+
+  function flag(el, ok, yes, no) {
+    el.textContent = ok ? yes : no;
+    el.className = ok ? "ok" : "bad";
+  }
+  flag($("secure"), secure, "是", "否");
+  flag($("hasMotion"), hasMotion, "有", "沒有");
+  flag($("hasOrient"), hasOrient, "有", "沒有");
+  $("ua").textContent = navigator.userAgent;
+  $("href").textContent = location.href;
+
+  var TEST_MS = 3000;
+  var count = 0, nonNull = 0, moved = false;
+  var startTime = 0, firstTime = 0, lastTime = 0;
+  var denied = false, finished = false, timer = null;
+
+  function verdict(ok, text) {
+    var v = $("verdict");
+    v.textContent = text;
+    v.className = ok ? "pass" : "fail";
+  }
+
+  function onMotion(e) {
+    var now = performance.now();
+    if (!firstTime) firstTime = now;
+    lastTime = now;
+    count++;
+    $("count").textContent = count;
+    if (count > 1 && lastTime > firstTime) {
+      $("hz").textContent = ((count - 1) * 1000 / (lastTime - firstTime)).toFixed(1);
+    }
+    var r = e.rotationRate;
+    if (r) {
+      nonNull++;
+      var a = r.alpha, b = r.beta, g = r.gamma;
+      $("ra").textContent = a == null ? "-" : a.toFixed(1);
+      $("rb").textContent = b == null ? "-" : b.toFixed(1);
+      $("rg").textContent = g == null ? "-" : g.toFixed(1);
+      if (Math.abs(a || 0) > 1 || Math.abs(b || 0) > 1 || Math.abs(g || 0) > 1) moved = true;
+    }
+  }
+
+  function finish() {
+    finished = true;
+    $("start").disabled = false;
+    $("start").textContent = "再測一次";
+    if (!secure) return verdict(false, "無法使用：不是安全連線");
+    if (!hasMotion) return verdict(false, "無法使用：瀏覽器沒有 DeviceMotionEvent");
+    if (denied) return verdict(false, "無法使用：使用者拒絕了權限");
+    if (count === 0) return verdict(false, "無法使用：沒有收到任何感測器事件");
+    if (nonNull === 0) return verdict(false, "無法使用：收到事件但沒有角速度資料");
+    if (!moved) return verdict(false, "無法使用：角速度一直接近 0，請轉動手機後再測一次");
+    verdict(true, "可以使用");
+  }
+
+  function run() {
+    count = 0; nonNull = 0; moved = false; denied = false; finished = false;
+    firstTime = 0; lastTime = 0; startTime = performance.now();
+    $("count").textContent = "0";
+    $("hz").textContent = "-";
+    ["ra", "rb", "rg"].forEach(function (id) { $(id).textContent = "-"; });
+    verdict(false, "測試中…請轉動手機");
+    $("verdict").className = "";
+    $("start").disabled = true;
+    window.removeEventListener("devicemotion", onMotion);
+    window.addEventListener("devicemotion", onMotion);
+    clearTimeout(timer);
+    timer = setTimeout(finish, TEST_MS);
+  }
+
+  $("start").addEventListener("click", function () {
+    if (!secure || !hasMotion) { run(); clearTimeout(timer); return finish(); }
+    var req = window.DeviceMotionEvent.requestPermission;
+    if (typeof req === "function") {
+      // iOS：必須在點擊事件中要求權限。
+      var p;
+      try { p = req.call(window.DeviceMotionEvent); }
+      catch (err) { $("perm").textContent = "例外：" + err; $("perm").className = "bad"; run(); clearTimeout(timer); return finish(); }
+      p.then(function (state) {
+        $("perm").textContent = state;
+        $("perm").className = state === "granted" ? "ok" : "bad";
+        run();
+        if (state !== "granted") { denied = true; clearTimeout(timer); finish(); }
+      }).catch(function (err) {
+        $("perm").textContent = "例外：" + err;
+        $("perm").className = "bad";
+        run();
+        denied = true; clearTimeout(timer); finish();
+      });
+    } else {
+      $("perm").textContent = "不需要";
+      $("perm").className = "ok";
+      run();
+    }
+  });
+})();
+</script>
+</body>
+</html>
