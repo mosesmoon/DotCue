@@ -2,7 +2,7 @@
 
 用手機遙控簡報：翻頁、看講稿、跳頁、黑屏、雷射筆、畫筆。支援兩種簡報：
 
-- **HTML 簡報**：相容[嵐叔 HTML 演示模板](https://github.com/cclank/lanshu-html-ppt-templates)內建的手機遙控協定，模板不用修改。
+- **HTML 簡報**：支援 HTML 格式的簡報。
 - **PowerPoint**（Windows）：DotCue 透過 COM 自動化直接操作 PowerPoint 的放映，讀出講者備註、標題和投影片縮圖。
 
 一個執行檔，不用裝 Python。手機那端是網頁，不用裝 App。
