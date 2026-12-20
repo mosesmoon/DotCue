@@ -302,9 +302,11 @@ async fn guard(
     next: Next,
 ) -> Response {
     if app.hub.is_blocked(addr.ip()) {
+        drain(req).await;
         return (StatusCode::FORBIDDEN, "已封鎖").into_response();
     }
     let mut res = if cross_site(&req) {
+        drain(req).await;
         (StatusCode::FORBIDDEN, "不接受跨網站的請求").into_response()
     } else {
         next.run(req).await
@@ -316,6 +318,12 @@ async fn guard(
         HeaderValue::from_static("nosniff"),
     );
     res
+}
+
+/// 拒絕請求之前先把（小的）請求內容讀掉。不讀就回應並關閉連線時，
+/// 對方還在送的資料會讓系統直接重設連線（Windows 上尤其常見），用戶端就收不到 403。
+async fn drain(req: Request) {
+    let _ = axum::body::to_bytes(req.into_body(), 64 * 1024).await;
 }
 
 /// 會改變狀態或訂閱訊息的請求（所有 POST、`GET /api/s/…/events`），
