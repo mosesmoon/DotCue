@@ -3,9 +3,10 @@
 //! - 視窗皆為 `WS_POPUP` 加 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
 //!   WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`：置頂、滑鼠穿透、不搶焦點、不進工作列與 Alt‑Tab。
 //! - 光點：一個視窗，貼圖用 `UpdateLayeredWindow` 設一次，之後移動只改視窗位置。
-//! - spotlight：上、下、左、右四塊純色半透明視窗（`LWA_ALPHA`）圍住一塊「中間透明、
-//!   往外漸暗」的貼圖視窗；移動時只用 `DeferWindowPos` 一次更新這五個視窗的位置與大小，
-//!   不會每幀重畫整個螢幕。亮圈靠近 `area` 邊緣時貼圖視窗裁在 `area` 內。
+//! - spotlight：單一視窗覆蓋整個 `area`，背後是一塊只配置一次的 32 位元 DIB section
+//!   （預乘 alpha）。第一次顯示整塊填暗色並畫上亮圈；之後移動只重畫「舊亮圈 ∪ 新亮圈」
+//!   那一小塊，再用 `UpdateLayeredWindowIndirect` 的 `prcDirty` 只更新該髒矩形。
+//!   整個畫面只有一個視窗，不存在多視窗之間的接縫。隱藏或換成光點樣式時釋放 DIB。
 //! - `show` 只把最新的目標放進共享欄位再喚醒覆蓋層執行緒，不排隊、不阻塞。
 
 use std::cell::RefCell;
@@ -18,29 +19,29 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLACK_BRUSH, BLENDFUNCTION,
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    EndPaint, EnumDisplayMonitors, FillRect, GetMonitorInfoW, GetStockObject, HBITMAP, HBRUSH, HDC,
-    HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, PAINTSTRUCT, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DispatchMessageW,
-    EndDeferWindowPos, GetMessageW, HTTRANSPARENT, HWND_MESSAGE, HWND_TOPMOST, KillTimer,
-    LWA_ALPHA, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HTTRANSPARENT, HWND_MESSAGE,
+    HWND_TOPMOST, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassExW,
+    SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetTimer, SetWindowPos, TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use super::{
-    Bitmap, Monitor, Rect, SPOT_DARK_ALPHA, Style, dot_bitmap, spotlight_bitmap, spotlight_radius,
+    Bitmap, Monitor, Rect, Span, Style, dot_bitmap, spot_clip, spot_paint, spotlight_bitmap,
+    spotlight_radius,
 };
 
 /// 超過這段時間沒有新的 `show` 就自動隱藏。
@@ -208,13 +209,19 @@ struct Tex {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
+    /// DIB 像素記憶體（由上而下的 BGRA），生命週期與本物件相同。
+    bits: *mut u8,
     w: i32,
     h: i32,
 }
 
 impl Tex {
-    fn new(b: &Bitmap) -> Option<Tex> {
-        // SAFETY: 建立記憶體 DC 與 DIB section，把像素複製進去；失敗時釋放已建立的資源。
+    /// 建立 `w`×`h`、內容全為 0 的 DIB。
+    fn blank(w: i32, h: i32) -> Option<Tex> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        // SAFETY: 建立記憶體 DC 與 DIB section；失敗時釋放已建立的資源。
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
@@ -223,8 +230,8 @@ impl Tex {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: b.w,
-                    biHeight: -b.h, // 負值＝由上而下
+                    biWidth: w,
+                    biHeight: -h, // 負值＝由上而下
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -243,22 +250,37 @@ impl Tex {
                 let _ = DeleteDC(dc);
                 return None;
             }
-            std::ptr::copy_nonoverlapping(b.bgra.as_ptr(), bits as *mut u8, b.bgra.len());
             let old = SelectObject(dc, HGDIOBJ(bmp.0));
             Some(Tex {
                 dc,
                 bmp,
                 old,
-                w: b.w,
-                h: b.h,
+                bits: bits as *mut u8,
+                w,
+                h,
             })
         }
+    }
+
+    /// 由預乘 alpha 的 BGRA 貼圖建立。
+    fn new(b: &Bitmap) -> Option<Tex> {
+        let tex = Tex::blank(b.w, b.h)?;
+        // SAFETY: bits 指向 w*h*4 位元組的 DIB 記憶體，b.bgra 長度正好相同，兩者不重疊。
+        unsafe { std::ptr::copy_nonoverlapping(b.bgra.as_ptr(), tex.bits, b.bgra.len()) };
+        Some(tex)
+    }
+
+    /// 以 32 位元字（B、G、R、A 由低位到高位）檢視整塊 DIB。
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        // SAFETY: DIB section 的記憶體至少 4 位元組對齊、大小為 w*h*4，且只由本物件擁有；
+        // 回傳的可變參照受 &mut self 約束，不會與其他參照重疊。
+        unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u32, (self.w * self.h) as usize) }
     }
 }
 
 impl Drop for Tex {
     fn drop(&mut self) {
-        // SAFETY: 這些控制代碼都是 Tex::new 建立、只由本物件擁有。
+        // SAFETY: 這些控制代碼都是 Tex::blank 建立、只由本物件擁有。
         unsafe {
             SelectObject(self.dc, self.old);
             let _ = DeleteObject(HGDIOBJ(self.bmp.0));
@@ -291,20 +313,68 @@ fn update_layered(hwnd: HWND, tex: &Tex, dst: POINT, src: POINT, size: SIZE) {
     };
 }
 
+/// 只把 `tex` 中視窗內座標 `dirty` 這一塊更新到分層視窗（位置與大小維持 `area`）。
+///
+/// 必須明確帶入 `pptDst`／`psize`：實測在 Windows 11 上兩者為 NULL 時，髒矩形更新會被 DWM 忽略。
+fn update_dirty(hwnd: HWND, tex: &Tex, area: Rect, dirty: Span) {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let src = POINT { x: 0, y: 0 };
+    let dst = POINT {
+        x: area.x,
+        y: area.y,
+    };
+    let sz = SIZE {
+        cx: area.w,
+        cy: area.h,
+    };
+    let rc = RECT {
+        left: dirty.0,
+        top: dirty.1,
+        right: dirty.2,
+        bottom: dirty.3,
+    };
+    let info = UPDATELAYEREDWINDOWINFO {
+        cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+        hdcDst: HDC::default(),
+        pptDst: &dst,
+        psize: &sz,
+        hdcSrc: tex.dc,
+        pptSrc: &src,
+        crKey: COLORREF(0),
+        pblend: &blend,
+        dwFlags: ULW_ALPHA,
+        prcDirty: &rc,
+    };
+    // SAFETY: info 內的指標都指向本函式的區域變數，呼叫期間有效；hwnd 為本執行緒建立的分層視窗。
+    let _ = unsafe { UpdateLayeredWindowIndirect(hwnd, &info) };
+}
+
 // ───────────────────────── 覆蓋層狀態 ─────────────────────────
+
+/// spotlight 的畫面緩衝：一塊涵蓋整個 `area` 的 DIB 與目前亮圈位置。
+struct SpotBuf {
+    tex: Tex,
+    area: Rect,
+    /// 亮圈貼圖左上角在 `area` 內的座標（可為負，代表超出 `area`）。
+    origin: (i32, i32),
+}
 
 struct Ui {
     ctl: HWND,
     dot: HWND,
-    /// 上、下、左、右四塊純色暗區。
-    bars: [HWND; 4],
-    hole: HWND,
+    /// spotlight 的單一覆蓋視窗。
+    spot: HWND,
     /// 光點貼圖與其對應的 (樣式, area 高度)。
     dot_tex: Option<((Style, i32), Tex)>,
-    /// spotlight 貼圖與其對應的 area 高度。
-    hole_tex: Option<(i32, Tex)>,
-    /// 亮圈視窗目前使用的貼圖區塊 (src_x, src_y, w, h)。
-    hole_view: Option<(i32, i32, i32, i32)>,
+    /// spotlight 亮圈貼圖與其對應的 area 高度。
+    hole_bmp: Option<(i32, Bitmap)>,
+    /// spotlight 顯示期間才存在的畫面緩衝。
+    spot_buf: Option<SpotBuf>,
     dot_visible: bool,
     spot_visible: bool,
     deadline: Instant,
@@ -335,22 +405,6 @@ fn common_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 unsafe extern "system" fn tex_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    common_proc(hwnd, msg, wp, lp)
-}
-
-/// 純色暗區：以黑色填滿；半透明由 `LWA_ALPHA` 負責。
-unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        // SAFETY: 標準的 BeginPaint／EndPaint 配對，只在本視窗的 WM_PAINT 內使用。
-        unsafe {
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-            FillRect(hdc, &ps.rcPaint, brush);
-            let _ = EndPaint(hwnd, &ps);
-        }
-        return LRESULT(0);
-    }
     common_proc(hwnd, msg, wp, lp)
 }
 
@@ -425,12 +479,11 @@ impl Ui {
 
     fn hide_spot(&mut self) {
         if self.spot_visible {
-            for &b in &self.bars {
-                Self::hide_window(b);
-            }
-            Self::hide_window(self.hole);
+            Self::hide_window(self.spot);
             self.spot_visible = false;
         }
+        // 釋放（4K 約 33 MB 的）畫面緩衝。
+        self.spot_buf = None;
     }
 
     fn hide_all(&mut self) {
@@ -509,64 +562,90 @@ impl Ui {
 
     fn show_spot(&mut self, area: Rect, cx: i32, cy: i32) {
         let r = spotlight_radius(area.h);
-        if self.hole_tex.as_ref().map(|(h, _)| *h) != Some(area.h) {
-            self.hole_tex = Tex::new(&spotlight_bitmap(area.h)).map(|t| (area.h, t));
-            self.hole_view = None;
+        if self.hole_bmp.as_ref().map(|(h, _)| *h) != Some(area.h) {
+            self.hole_bmp = Some((area.h, spotlight_bitmap(area.h)));
         }
-        let Some((_, tex)) = &self.hole_tex else {
+        let Some((_, hole)) = &self.hole_bmp else {
             return;
         };
-        // 亮圈方塊（可能超出 area）與裁到 area 內的部分。
-        let (ax0, ay0) = (area.x, area.y);
-        let (ax1, ay1) = (area.x + area.w, area.y + area.h);
-        let hx0 = (cx - r).max(ax0);
-        let hy0 = (cy - r).max(ay0);
-        let hx1 = (cx + r).min(ax1);
-        let hy1 = (cy + r).min(ay1);
-        let view = (hx0 - (cx - r), hy0 - (cy - r), hx1 - hx0, hy1 - hy0);
-        if self.hole_view != Some(view) {
-            // 貼圖區塊改變（含第一次、被裁切時）才需要重新設定貼圖。
+        let origin = (cx - area.x - r, cy - area.y - r);
+        let full: Span = (0, 0, area.w, area.h);
+        let reuse = self.spot_buf.as_ref().is_some_and(|b| b.area == area);
+        if !reuse {
+            // 第一次顯示或 area 改變：重新配置，整塊填暗色、畫上亮圈，整面更新一次。
+            self.spot_buf = None;
+            let Some(mut tex) = Tex::blank(area.w, area.h) else {
+                return;
+            };
+            spot_paint(tex.pixels_mut(), area.w, area.h, hole, origin, full);
             update_layered(
-                self.hole,
-                tex,
-                POINT { x: hx0, y: hy0 },
+                self.spot,
+                &tex,
                 POINT {
-                    x: view.0,
-                    y: view.1,
+                    x: area.x,
+                    y: area.y,
                 },
+                POINT { x: 0, y: 0 },
                 SIZE {
-                    cx: view.2,
-                    cy: view.3,
+                    cx: area.w,
+                    cy: area.h,
                 },
             );
-            self.hole_view = Some(view);
+            self.spot_buf = Some(SpotBuf { tex, area, origin });
+            // SAFETY: self.spot 為本執行緒建立的視窗；顯示但不啟動，並維持置頂。
+            let _ = unsafe {
+                SetWindowPos(
+                    self.spot,
+                    Some(HWND_TOPMOST),
+                    area.x,
+                    area.y,
+                    area.w,
+                    area.h,
+                    SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_SHOWWINDOW.0),
+                )
+            };
+            self.spot_visible = true;
+            return;
         }
-        let show = SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_SHOWWINDOW.0);
-        let move_only = SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_SHOWWINDOW.0 | SWP_NOSIZE.0);
-        // 上、下、左、右四塊暗區與亮圈視窗：(視窗, x, y, 寬, 高, 旗標)。
-        let items = [
-            (self.bars[0], ax0, ay0, area.w, hy0 - ay0, show),
-            (self.bars[1], ax0, hy1, area.w, ay1 - hy1, show),
-            (self.bars[2], ax0, hy0, hx0 - ax0, hy1 - hy0, show),
-            (self.bars[3], hx1, hy0, ax1 - hx1, hy1 - hy0, show),
-            (self.hole, hx0, hy0, view.2, view.3, move_only),
-        ];
-        // SAFETY: 所有視窗都是本執行緒建立的；DeferWindowPos 失敗時 HDWP 已失效，改逐一 SetWindowPos。
-        unsafe {
-            let mut deferred = BeginDeferWindowPos(items.len() as i32).ok();
-            for &(hwnd, x, y, w, h, flags) in &items {
-                if let Some(hdwp) = deferred {
-                    deferred =
-                        DeferWindowPos(hdwp, hwnd, Some(HWND_TOPMOST), x, y, w, h, flags).ok();
-                }
+        let Some(buf) = self.spot_buf.as_mut() else {
+            return;
+        };
+        if buf.origin != origin {
+            // 舊、新亮圈外接矩形；相交時合成一塊，否則分兩塊各自更新，避免重畫中間的大片區域。
+            let sq = |o: (i32, i32)| -> Span { (o.0, o.1, o.0 + 2 * r, o.1 + 2 * r) };
+            let (a, b) = (sq(buf.origin), sq(origin));
+            let overlap = a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+            let regions: Vec<Span> = if overlap {
+                vec![(a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))]
+            } else {
+                vec![a, b]
+            };
+            let regions: Vec<Span> = regions
+                .into_iter()
+                .filter_map(|s| spot_clip(s, area.w, area.h))
+                .collect();
+            for &s in &regions {
+                spot_paint(buf.tex.pixels_mut(), area.w, area.h, hole, origin, s);
             }
-            let done = deferred.is_some_and(|hdwp| EndDeferWindowPos(hdwp).is_ok());
-            if !done {
-                for &(hwnd, x, y, w, h, flags) in &items {
-                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
-                }
+            for &s in &regions {
+                update_dirty(self.spot, &buf.tex, area, s);
             }
+            buf.origin = origin;
         }
+        // SAFETY: self.spot 為本執行緒建立的視窗；只重新確認顯示與置頂，不移動、不改大小、不啟動。
+        let _ = unsafe {
+            SetWindowPos(
+                self.spot,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SET_WINDOW_POS_FLAGS(
+                    SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0 | SWP_SHOWWINDOW.0,
+                ),
+            )
+        };
         self.spot_visible = true;
     }
 }
@@ -600,7 +679,6 @@ fn register(
     hinst: HINSTANCE,
     name: PCWSTR,
     proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    black_bg: bool,
 ) -> bool {
     // SAFETY: 註冊視窗類別；lpszClassName 為靜態寬字串。
     unsafe {
@@ -608,11 +686,6 @@ fn register(
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(proc),
             hInstance: hinst,
-            hbrBackground: if black_bg {
-                HBRUSH(GetStockObject(BLACK_BRUSH).0)
-            } else {
-                HBRUSH::default()
-            },
             lpszClassName: name,
             ..Default::default()
         };
@@ -651,12 +724,8 @@ fn create_ui() -> Option<Ui> {
     // SAFETY: 取得本模組的 HINSTANCE。
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }.ok()?.into();
     let tex_class = w!("DotCueOverlayTex");
-    let bar_class = w!("DotCueOverlayBar");
     let ctl_class = w!("DotCueOverlayCtl");
-    if !(register(hinst, tex_class, tex_proc, false)
-        && register(hinst, bar_class, bar_proc, true)
-        && register(hinst, ctl_class, ctl_proc, false))
-    {
+    if !(register(hinst, tex_class, tex_proc) && register(hinst, ctl_class, ctl_proc)) {
         return None;
     }
     let ctl = create_window(
@@ -667,23 +736,14 @@ fn create_ui() -> Option<Ui> {
         Some(HWND_MESSAGE),
     )?;
     let dot = create_window(hinst, tex_class, EX_STYLE, WS_POPUP, None)?;
-    let hole = create_window(hinst, tex_class, EX_STYLE, WS_POPUP, None)?;
-    let mut bars = [HWND::default(); 4];
-    for b in &mut bars {
-        let hwnd = create_window(hinst, bar_class, EX_STYLE, WS_POPUP, None)?;
-        // SAFETY: 純色暗區以固定 alpha 與下方畫面混合。
-        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), SPOT_DARK_ALPHA, LWA_ALPHA) }
-            .ok()?;
-        *b = hwnd;
-    }
+    let spot = create_window(hinst, tex_class, EX_STYLE, WS_POPUP, None)?;
     Some(Ui {
         ctl,
         dot,
-        bars,
-        hole,
+        spot,
         dot_tex: None,
-        hole_tex: None,
-        hole_view: None,
+        hole_bmp: None,
+        spot_buf: None,
         dot_visible: false,
         spot_visible: false,
         deadline: Instant::now(),

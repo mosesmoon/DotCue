@@ -17,10 +17,11 @@ fn main() {
 mod win {
     use std::time::{Duration, Instant};
 
-    use dotcue::overlay::{self, Rect, Style};
+    use dotcue::overlay::{self, Rect, Style, dot_color, dot_diameter, spotlight_radius};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT,
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
         DeleteObject, EndPaint, FillRect, GRAY_BRUSH, GetDC, GetPixel, GetStockObject, HBRUSH,
         HGDIOBJ, PAINTSTRUCT, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject, UpdateWindow,
     };
@@ -31,7 +32,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
         PeekMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_PAINT,
-        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::w;
 
@@ -119,7 +120,7 @@ mod win {
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 w!("DotCueOverlayDemoBg"),
                 w!("DotCue overlay check"),
                 WS_POPUP,
@@ -157,27 +158,32 @@ mod win {
 
     /// 擷取 (`x`, `y`) 周圍 5×5 的平均顏色，回傳 `[R, G, B]`。
     fn sample(x: i32, y: i32) -> [i32; 3] {
-        const N: i32 = 5;
+        sample_n(x, y, 5)
+    }
+
+    /// 擷取 (`x`, `y`) 周圍 `n`×`n`（`n` 為奇數）的平均顏色，回傳 `[R, G, B]`。
+    fn sample_n(x: i32, y: i32, n: i32) -> [i32; 3] {
+        let n_px = n;
         // SAFETY: 螢幕 DC 與記憶體 DC 只在本函式內使用，結束前全部釋放。
         unsafe {
             let screen = GetDC(None);
             let mem = CreateCompatibleDC(Some(screen));
-            let bmp = CreateCompatibleBitmap(screen, N, N);
+            let bmp = CreateCompatibleBitmap(screen, n_px, n_px);
             let old = SelectObject(mem, HGDIOBJ(bmp.0));
             let _ = BitBlt(
                 mem,
                 0,
                 0,
-                N,
-                N,
+                n_px,
+                n_px,
                 Some(screen),
-                x - N / 2,
-                y - N / 2,
+                x - n_px / 2,
+                y - n_px / 2,
                 ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
             );
             let mut sum = [0i32; 3];
-            for j in 0..N {
-                for i in 0..N {
+            for j in 0..n_px {
+                for i in 0..n_px {
                     let c = GetPixel(mem, i, j).0;
                     sum[0] += (c & 0xFF) as i32;
                     sum[1] += ((c >> 8) & 0xFF) as i32;
@@ -188,8 +194,94 @@ mod win {
             let _ = DeleteObject(HGDIOBJ(bmp.0));
             let _ = DeleteDC(mem);
             ReleaseDC(None, screen);
-            sum.map(|v| v / (N * N))
+            sum.map(|v| v / (n_px * n_px))
         }
+    }
+
+    /// 整個 `area` 的螢幕擷取（BGRA，由上而下）。
+    struct Shot {
+        w: i32,
+        h: i32,
+        data: Vec<u8>,
+    }
+
+    impl Shot {
+        /// 取 `area` 內相對座標 (`x`, `y`) 的 `[R, G, B]`。
+        fn px(&self, x: i32, y: i32) -> [i32; 3] {
+            let i = ((y * self.w + x) * 4) as usize;
+            [
+                i32::from(self.data[i + 2]),
+                i32::from(self.data[i + 1]),
+                i32::from(self.data[i]),
+            ]
+        }
+    }
+
+    /// 擷取整個 `area`（含分層視窗）；失敗回 `None`。
+    fn capture(area: Rect) -> Option<Shot> {
+        // SAFETY: 螢幕 DC、記憶體 DC 與 DIB 只在本函式內使用，結束前全部釋放；
+        // bits 指向 w*h*4 位元組的 DIB 記憶體，複製完才釋放。
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: area.w,
+                    biHeight: -area.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let result = match CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            {
+                Ok(bmp) if !bits.is_null() => {
+                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                    let ok = BitBlt(
+                        mem,
+                        0,
+                        0,
+                        area.w,
+                        area.h,
+                        Some(screen),
+                        area.x,
+                        area.y,
+                        ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+                    )
+                    .is_ok();
+                    let shot = ok.then(|| Shot {
+                        w: area.w,
+                        h: area.h,
+                        data: std::slice::from_raw_parts(
+                            bits as *const u8,
+                            (area.w * area.h * 4) as usize,
+                        )
+                        .to_vec(),
+                    });
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    shot
+                }
+                _ => None,
+            };
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            result
+        }
+    }
+
+    /// 與覆蓋層相同的規則，把相對位置換算成螢幕上的指標座標。
+    fn target(area: Rect, x: f64, y: f64) -> (i32, i32) {
+        let px = area.x + (x * f64::from(area.w)).round() as i32;
+        let py = area.y + (y * f64::from(area.h)).round() as i32;
+        (
+            px.clamp(area.x, area.x + area.w - 1),
+            py.clamp(area.y, area.y + area.h - 1),
+        )
     }
 
     fn check(area: Rect) -> bool {
@@ -218,22 +310,42 @@ mod win {
             ));
         }
 
-        // (b)(c) 三種雷射色：主色分量要明顯高於另外兩個，且與基準不同。
-        for (name, style, dom) in [
-            ("紅", Style::Red, 0),
-            ("綠", Style::Green, 1),
-            ("藍", Style::Blue, 2),
+        // (b)(c) 三種雷射色：中心是過曝核心，半徑 60% 處（不透明實心區）是高飽和純色。
+        let core_r = f64::from(dot_diameter(area.h)) / 2.0;
+        let off = (core_r * 0.6).round() as i32;
+        for (name, style, dom, limits) in [
+            ("紅", Style::Red, 0, [255, 70, 70]),
+            ("綠", Style::Green, 1, [40, 255, 70]),
+            ("藍", Style::Blue, 2, [70, 110, 255]),
         ] {
             overlay::show(area, style, 0.5, 0.5);
             pump_for(300);
-            let p = sample(cx, cy);
-            println!("{name}光中心：{p:?}");
-            let others: Vec<i32> = (0..3).filter(|&i| i != dom).map(|i| p[i]).collect();
-            if !others.iter().all(|&o| p[dom] >= o + 40) {
-                errors.push(format!("{name}光：主色分量不夠明顯 {p:?}"));
+            let (hot, solid) = (sample_n(cx, cy, 1), sample_n(cx + off, cy, 1));
+            println!(
+                "{name}光 {:?}：中心（過曝核心）{hot:?}，半徑 60% 處 {solid:?}",
+                dot_color(style)
+            );
+            if solid[dom] < 240 {
+                errors.push(format!("{name}光：實心區主色分量 < 240 {solid:?}"));
             }
-            if (p[dom] - base_c[dom]).abs() < 30 && p == base_c {
-                errors.push(format!("{name}光：與基準相同 {p:?}"));
+            for i in (0..3).filter(|&i| i != dom) {
+                if solid[i] > limits[i] {
+                    errors.push(format!(
+                        "{name}光：實心區分量 {i} 超過 {} {solid:?}",
+                        limits[i]
+                    ));
+                }
+                if hot[i] < solid[i] + 20 {
+                    errors.push(format!(
+                        "{name}光：中心沒有比實心區更白 {hot:?} vs {solid:?}"
+                    ));
+                }
+            }
+            if hot[dom] < 250 {
+                errors.push(format!("{name}光：中心主色分量不是滿值 {hot:?}"));
+            }
+            if solid == base_c {
+                errors.push(format!("{name}光：與基準相同 {solid:?}"));
             }
         }
 
@@ -248,6 +360,92 @@ mod win {
         if (0..3).any(|i| pk[i] > base_k[i] * 3 / 4) {
             errors.push(format!("spotlight 角落不夠暗：{pk:?} vs 基準 {base_k:?}"));
         }
+
+        // (d2) spotlight 接縫：亮圈半徑以外的每個像素都必須是暗色；移動到多個位置逐一檢查。
+        let r = spotlight_radius(area.h);
+        let dark = (f64::from(base_c[0]) * (1.0 - f64::from(overlay::SPOT_DARK_ALPHA) / 255.0))
+            .round() as i32;
+        println!("spotlight 半徑 {r}，預期暗色 ≈ {dark}（±2）");
+        let stops: [(f64, f64); 18] = [
+            (0.5, 0.5),
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.5, 0.0),
+            (0.5, 1.0),
+            (0.0, 0.5),
+            (1.0, 0.5),
+            (0.5, 0.5),
+            (0.501, 0.5),
+            (0.503, 0.502),
+            (0.52, 0.51),
+            (0.53, 0.53),
+            (0.1, 0.9),
+            (0.9, 0.1),
+            (0.3, 0.3),
+            (0.31, 0.3),
+        ];
+        let mut prev: Option<(i32, i32)> = None;
+        let mut bad_total = 0;
+        for &(fx, fy) in &stops {
+            let (tx, ty) = target(area, fx, fy);
+            overlay::show(area, Style::Spotlight, fx, fy);
+            overlay::flush();
+            pump_for(250);
+            let Some(shot) = capture(area) else {
+                errors.push("無法擷取螢幕".to_string());
+                break;
+            };
+            let (lx, ly) = (tx - area.x, ty - area.y);
+            let mut bad: Vec<String> = Vec::new();
+            let mut checked = 0u64;
+            for y in 0..shot.h {
+                let dy = f64::from(y) + 0.5 - f64::from(ly);
+                for x in 0..shot.w {
+                    let dx = f64::from(x) + 0.5 - f64::from(lx);
+                    if dx * dx + dy * dy > f64::from(r) * f64::from(r) {
+                        checked += 1;
+                        let p = shot.px(x, y);
+                        if p.iter().any(|&v| (v - dark).abs() > 2) {
+                            if bad.len() < 5 {
+                                bad.push(format!("({x},{y})={p:?}"));
+                            }
+                            bad_total += 1;
+                        }
+                    }
+                }
+            }
+            let centre = shot.px(lx, ly);
+            let mut note = String::new();
+            if let Some((px, py)) = prev {
+                let (px, py) = (px - area.x, py - area.y);
+                // 前一個位置若落在新亮圈之外，必須已經恢復成暗色（沒有殘影）。
+                let far = (f64::from(px - lx)).hypot(f64::from(py - ly)) > f64::from(r) + 1.0;
+                if far {
+                    let p = shot.px(px, py);
+                    if p.iter().any(|&v| (v - dark).abs() > 2) {
+                        errors.push(format!("({fx},{fy})：前一位置 ({px},{py}) 殘影 {p:?}"));
+                    }
+                    note = format!("，前位置已恢復 {p:?}");
+                }
+            }
+            println!(
+                "  spotlight ({fx:.3},{fy:.3}) → ({lx},{ly})：檢查 {checked} 像素，異常 {}，亮圈中心 {centre:?}{note}",
+                bad.len()
+            );
+            if !bad.is_empty() {
+                errors.push(format!(
+                    "spotlight ({fx},{fy}) 亮圈外有非暗色像素：{}",
+                    bad.join(" ")
+                ));
+            }
+            if (0..3).any(|i| (centre[i] - base_c[i]).abs() > 12) {
+                errors.push(format!("spotlight ({fx},{fy}) 亮圈中心被壓暗 {centre:?}"));
+            }
+            prev = Some((tx, ty));
+        }
+        println!("spotlight 接縫掃描：異常像素共 {bad_total}");
 
         // (e) hide 之後回到基準。
         overlay::hide();
