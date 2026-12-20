@@ -148,7 +148,7 @@ const cv=$('#ink'),g=cv.getContext('2d'),strokes={};let stroke=null,dot=null,fra
 const mine=()=>strokes[S.page]||(strokes[S.page]=[]);
 function fit(){const r=cv.getBoundingClientRect(),k=Math.min(2,devicePixelRatio||1);cv.width=r.width*k;cv.height=r.height*k;paint()}
 function paint(){frame=0;const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lineCap=g.lineJoin='round';
-  for(const s of strokes[S.page]||[]){g.strokeStyle=s.c;g.lineWidth=Math.max(2,W/1920*6);g.beginPath();
+  for(const s of strokes[S.page]||[]){g.strokeStyle=S.kind==='ppt'?'#1a1a1a':s.c;/* PowerPoint 只畫黑線 */g.lineWidth=Math.max(2,W/1920*6);g.beginPath();
     s.pts.forEach(([x,y],i)=>i?g.lineTo(x*W,y*H):g.moveTo(x*W,y*H));if(s.pts.length===1)g.lineTo(s.pts[0][0]*W+.5,s.pts[0][1]*H);g.stroke()}
   if(dot){const x=dot[0]*W,y=dot[1]*H,k=sty();g.beginPath();
     if(k==='spot'){g.arc(x,y,15,0,7);g.fillStyle='rgba(255,255,255,.18)';g.fill();g.strokeStyle='rgba(255,255,255,.95)';g.lineWidth=3;g.stroke()}
@@ -156,7 +156,7 @@ function paint(){frame=0;const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lin
       g.fillStyle=r;g.arc(x,y,18,0,7);g.fill()}}}
 const repaint=()=>{if(!frame)frame=requestAnimationFrame(paint)};
 
-function render(moved){status();const n=S.n||0;$('#num').textContent=two(S.page||0)+' / '+two(n);
+function render(moved){status();$('#inks').style.display=S.kind==='ppt'?'none':'';const n=S.n||0;$('#num').textContent=two(S.page||0)+' / '+two(n);
   if(S.aspect>0)document.documentElement.style.setProperty('--ar',String(S.aspect));
   const note=(S.notes||[])[(S.page||1)-1];$('#notes').textContent=note||'（這頁沒有備註）';$('#notes').classList.toggle('none',!note);
   $('#dark').classList.toggle('on',!!S.blank);$('#dark').textContent=S.blank?'恢復畫面':'黑屏';

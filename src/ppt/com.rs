@@ -709,6 +709,7 @@ impl Show {
             }
         };
         let screen = match state {
+            PP_DONE => Screen::Ended,
             PP_BLACK => Screen::Black,
             PP_WHITE => Screen::White,
             _ => Screen::Normal,
@@ -774,7 +775,8 @@ impl ShowApi for Show {
 
     fn set_screen(&mut self, screen: Screen) -> Result<(), String> {
         let state = match screen {
-            Screen::Normal => PP_RUNNING,
+            // Ended 只會讀到、不會設定；防萬一照一般畫面處理
+            Screen::Normal | Screen::Ended => PP_RUNNING,
             Screen::Black => PP_BLACK,
             Screen::White => PP_WHITE,
         };

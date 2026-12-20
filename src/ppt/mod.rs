@@ -9,7 +9,7 @@ pub mod check;
 #[cfg(windows)]
 mod com;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
@@ -43,6 +43,9 @@ pub enum Screen {
     Normal,
     Black,
     White,
+    /// 最後一頁之後的「放映結束」黑畫面（再按一次下一頁 PowerPoint 就會結束放映）。
+    /// 只會從 [`ShowApi::status`] 讀到，不能拿來設定；回報給手機時視同一般畫面。
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +96,10 @@ struct Stroke {
 /// 把手機指令翻譯成 [`ShowApi`] 呼叫。
 #[derive(Default)]
 pub struct Bridge {
+    /// 每一頁各自的筆畫（PowerPoint 每頁各自保留筆跡，換頁不會清掉）。
     strokes: HashMap<u32, Vec<Stroke>>,
+    /// 筆跡被 `erase` 清掉（它清的是整場放映所有頁）、等換到那一頁再重畫的頁碼。
+    pending: HashSet<u32>,
     current: Option<Stroke>,
     laser_seen: Option<Instant>,
     /// 最近一次顯示雷射光點用的樣式；逾時自動關閉時沿用。
@@ -119,7 +125,14 @@ impl Bridge {
     pub fn handle(&mut self, api: &mut dyn ShowApi, cmd: &Value) -> Result<(), String> {
         match cmd.get("t").and_then(Value::as_str).unwrap_or("") {
             "key" => match cmd.get("k").and_then(Value::as_str).unwrap_or("") {
-                "ArrowRight" | "ArrowDown" | "PageDown" | " " | "Enter" | "n" | "N" => api.next(),
+                // 已在「放映結束」畫面時再按下一頁，PowerPoint 會結束整場放映：忽略
+                "ArrowRight" | "ArrowDown" | "PageDown" | " " | "Enter" | "n" | "N" => {
+                    if self.screen == Some(Screen::Ended) {
+                        Ok(())
+                    } else {
+                        api.next()
+                    }
+                }
                 "ArrowLeft" | "ArrowUp" | "PageUp" | "Backspace" | "p" | "P" => api.previous(),
                 "Home" => api.first(),
                 "End" => api.last(),
@@ -162,20 +175,18 @@ impl Bridge {
             }
             "pen" => self.pen(api, cmd),
             "undo" => {
+                self.sync(api)?;
                 let list = self.strokes.entry(self.page).or_default();
                 if list.pop().is_none() {
                     return Ok(());
                 }
-                api.erase()?;
-                for s in list.iter() {
-                    draw_stroke(api, s)?;
-                }
-                Ok(())
+                self.erase_all(api)
             }
             "clear" => {
+                self.sync(api)?;
                 self.strokes.remove(&self.page);
                 self.current = None;
-                api.erase()
+                self.erase_all(api)
             }
             _ => Ok(()),
         }
@@ -199,6 +210,8 @@ impl Bridge {
             .unwrap_or_default();
         match cmd.get("a").and_then(Value::as_str).unwrap_or("") {
             "down" => {
+                // 這一頁若還有待重畫的舊筆跡，先畫回去再畫新的
+                self.sync(api)?;
                 let color = parse_color(cmd.get("c").and_then(Value::as_str).unwrap_or(""));
                 let stroke = Stroke { color, points };
                 // 只有一個點時畫一個小點
@@ -239,14 +252,43 @@ impl Bridge {
         Ok(())
     }
 
-    /// PowerPoint 的狀態改變時呼叫。換頁後 PowerPoint 會清掉筆跡，這裡也跟著清掉紀錄。
+    /// PowerPoint 的狀態改變時呼叫。PowerPoint 每頁各自保留筆跡，所以換頁時筆畫紀錄不清；
+    /// 只丟掉還沒畫完的那一筆。要重畫的頁由 [`Bridge::sync`] 處理（這裡讀不到 `ShowApi`）。
     pub fn observe(&mut self, status: Status) {
         if status.page != self.page {
-            self.strokes.clear();
             self.current = None;
             self.page = status.page;
         }
         self.screen = Some(status.screen);
+    }
+
+    /// 目前這一頁若被 `erase` 清掉過（在 `pending` 裡），把它的筆畫重畫回去。
+    /// 成功才取消標記；失敗保留標記，下次再進這一頁（或畫筆、復原、清除前）會再試。
+    /// 只在持有 `ShowApi` 的指令處理與主迴圈呼叫，不在讀狀態的路徑上。
+    pub fn sync(&mut self, api: &mut dyn ShowApi) -> Result<(), String> {
+        if !self.pending.contains(&self.page) {
+            return Ok(());
+        }
+        if let Some(list) = self.strokes.get(&self.page) {
+            for s in list {
+                draw_stroke(api, s)?;
+            }
+        }
+        self.pending.remove(&self.page);
+        Ok(())
+    }
+
+    /// `ShowApi::erase` 會清掉整場放映所有頁的筆跡：清完後所有有紀錄筆畫的頁都標成待重畫，
+    /// 目前這一頁立刻重畫，其他頁等換過去時再由 [`Bridge::sync`] 畫回去。
+    fn erase_all(&mut self, api: &mut dyn ShowApi) -> Result<(), String> {
+        api.erase()?;
+        self.pending = self
+            .strokes
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&p, _)| p)
+            .collect();
+        self.sync(api)
     }
 }
 
@@ -262,7 +304,7 @@ fn draw_stroke(api: &mut dyn ShowApi, s: &Stroke) -> Result<(), String> {
 
 fn screen_code(screen: Screen) -> &'static str {
     match screen {
-        Screen::Normal => "",
+        Screen::Normal | Screen::Ended => "",
         Screen::Black => "b",
         Screen::White => "w",
     }
@@ -681,6 +723,9 @@ fn drive_inner(
                     if now != status {
                         status = now;
                         bridge.observe(now);
+                        if let Err(e) = bridge.sync(api) {
+                            record(format!("重畫第 {} 頁筆跡：{e}", now.page));
+                        }
                         hub.post_state(code, status_state(now));
                     }
                 }
@@ -1030,6 +1075,187 @@ mod tests {
         b.handle(&mut api, &json!({"t":"clear"})).unwrap();
         b.handle(&mut api, &json!({"t":"undo"})).unwrap();
         assert_eq!(api.log, ["erase"]);
+    }
+
+    fn at_page(b: &mut Bridge, page: u32) {
+        b.observe(Status {
+            page,
+            screen: Screen::Normal,
+        });
+    }
+
+    /// 在目前這一頁畫一個單點的筆畫，`x` 用來分辨是哪一筆。
+    fn dot(b: &mut Bridge, api: &mut Fake, x: f64) {
+        b.handle(
+            api,
+            &json!({"t":"pen","a":"down","c":"#000000","pts":[[x,0.5]]}),
+        )
+        .unwrap();
+        b.handle(api, &json!({"t":"pen","a":"up","pts":[]}))
+            .unwrap();
+    }
+
+    fn draws(api: &Fake) -> usize {
+        api.log.iter().filter(|l| l.starts_with("draw")).count()
+    }
+
+    #[test]
+    fn strokes_survive_page_change_and_undo_works_after_return() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        at_page(&mut b, 1);
+        dot(&mut b, &mut api, 0.1);
+        dot(&mut b, &mut api, 0.2);
+        at_page(&mut b, 2);
+        at_page(&mut b, 1);
+        b.sync(&mut api).unwrap();
+        api.log.clear();
+        b.handle(&mut api, &json!({"t":"undo"})).unwrap();
+        assert_eq!(api.log.len(), 2, "erase + 剩下那一筆：{:?}", api.log);
+        assert_eq!(api.log[0], "erase");
+        assert!(api.log[1].starts_with("draw (0.1, 0.5)"), "{:?}", api.log);
+    }
+
+    #[test]
+    fn other_pages_are_redrawn_once_after_clear() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        at_page(&mut b, 1);
+        dot(&mut b, &mut api, 0.1);
+        at_page(&mut b, 2);
+        dot(&mut b, &mut api, 0.9);
+        api.log.clear();
+        b.handle(&mut api, &json!({"t":"clear"})).unwrap();
+        assert_eq!(api.log, ["erase"], "第 2 頁已清空，沒有東西要重畫");
+        at_page(&mut b, 1);
+        b.sync(&mut api).unwrap();
+        assert_eq!(draws(&api), 1, "第 1 頁重畫一次：{:?}", api.log);
+        api.log.clear();
+        at_page(&mut b, 2);
+        b.sync(&mut api).unwrap();
+        at_page(&mut b, 1);
+        b.sync(&mut api).unwrap();
+        assert!(api.log.is_empty(), "不重複重畫：{:?}", api.log);
+    }
+
+    #[test]
+    fn undo_marks_other_pages_for_redraw() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        at_page(&mut b, 1);
+        dot(&mut b, &mut api, 0.1);
+        at_page(&mut b, 2);
+        dot(&mut b, &mut api, 0.9);
+        dot(&mut b, &mut api, 0.8);
+        api.log.clear();
+        b.handle(&mut api, &json!({"t":"undo"})).unwrap();
+        assert_eq!(draws(&api), 1, "目前頁立刻重畫剩下的一筆");
+        at_page(&mut b, 1);
+        api.log.clear();
+        b.sync(&mut api).unwrap();
+        assert_eq!(draws(&api), 1, "第 1 頁換過去時重畫");
+    }
+
+    #[test]
+    fn failed_redraw_keeps_the_mark() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        at_page(&mut b, 1);
+        dot(&mut b, &mut api, 0.1);
+        at_page(&mut b, 2);
+        dot(&mut b, &mut api, 0.9);
+        b.handle(&mut api, &json!({"t":"clear"})).unwrap();
+        at_page(&mut b, 1);
+        let mut broken = FailDraw(fake());
+        assert!(b.sync(&mut broken).is_err());
+        at_page(&mut b, 2);
+        at_page(&mut b, 1);
+        api.log.clear();
+        b.sync(&mut api).unwrap();
+        assert_eq!(draws(&api), 1, "標記還在，這次重畫成功");
+        api.log.clear();
+        b.sync(&mut api).unwrap();
+        assert!(api.log.is_empty());
+    }
+
+    /// `draw` 一律失敗的包裝。
+    struct FailDraw(Fake);
+
+    impl ShowApi for FailDraw {
+        fn info(&mut self) -> Result<DeckInfo, String> {
+            self.0.info()
+        }
+        fn status(&mut self) -> Result<Option<Status>, String> {
+            self.0.status()
+        }
+        fn next(&mut self) -> Result<(), String> {
+            self.0.next()
+        }
+        fn previous(&mut self) -> Result<(), String> {
+            self.0.previous()
+        }
+        fn first(&mut self) -> Result<(), String> {
+            self.0.first()
+        }
+        fn last(&mut self) -> Result<(), String> {
+            self.0.last()
+        }
+        fn goto(&mut self, page: u32) -> Result<(), String> {
+            self.0.goto(page)
+        }
+        fn set_screen(&mut self, screen: Screen) -> Result<(), String> {
+            self.0.set_screen(screen)
+        }
+        fn export_thumb(&mut self, page: u32, path: &Path, width: u32) -> Result<(), String> {
+            self.0.export_thumb(page, path, width)
+        }
+        fn laser(&mut self, at: Option<(f64, f64)>, style: Style) -> Result<(), String> {
+            self.0.laser(at, style)
+        }
+        fn draw(&mut self, _: (f64, f64), _: (f64, f64), _: u32) -> Result<(), String> {
+            Err("畫不出來".into())
+        }
+        fn erase(&mut self) -> Result<(), String> {
+            self.0.erase()
+        }
+        fn end(&mut self) -> Result<(), String> {
+            self.0.end()
+        }
+    }
+
+    #[test]
+    fn next_keys_ignored_on_end_screen() {
+        let (mut api, mut b) = (fake(), Bridge::default());
+        b.observe(Status {
+            page: 5,
+            screen: Screen::Ended,
+        });
+        for k in [
+            "ArrowRight",
+            "ArrowDown",
+            "PageDown",
+            " ",
+            "Enter",
+            "n",
+            "N",
+        ] {
+            b.handle(&mut api, &json!({"t":"key","k":k})).unwrap();
+        }
+        assert!(api.log.is_empty(), "{:?}", api.log);
+        b.handle(&mut api, &json!({"t":"key","k":"ArrowLeft"}))
+            .unwrap();
+        b.handle(&mut api, &json!({"t":"go","n":3})).unwrap();
+        assert_eq!(api.log, ["previous", "goto 3"]);
+        // 回到一般畫面後下一頁恢復作用
+        at_page(&mut b, 4);
+        b.handle(&mut api, &json!({"t":"key","k":"ArrowRight"}))
+            .unwrap();
+        assert_eq!(api.log.last().unwrap(), "next");
+    }
+
+    #[test]
+    fn end_screen_is_shown_to_phone_as_normal() {
+        let s = status_state(Status {
+            page: 5,
+            screen: Screen::Ended,
+        });
+        assert_eq!(s["blank"], "");
     }
 
     #[test]
