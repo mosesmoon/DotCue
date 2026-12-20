@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#101114"><title>DotCue 遙控器</title>
+<style>
+:root{--bg:#101114;--card:#1B1C21;--line:#2D2E35;--fg:#F3F3F5;--mute:#9D9EA8;--acc:#5EC8F2;--go:#E6F6FF;--go-fg:#08202C}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"PingFang TC","Microsoft JhengHei","Noto Sans TC",sans-serif;overscroll-behavior:none}
+body{display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);-webkit-user-select:none;user-select:none}
+button{font:inherit;color:inherit;cursor:pointer;border:0}
+.top{display:flex;align-items:center;gap:10px;padding:12px 16px}
+.led{flex:none;width:10px;height:10px;border-radius:50%;background:#FF453A}
+.led.wait{background:#FFD60A}.led.ok{background:#30D158}
+.name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px;color:var(--mute)}
+.num{font:600 20px/1 ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.clock{padding:7px 9px;border-radius:8px;background:var(--card);font:500 15px/1 ui-monospace,Menlo,Consolas,monospace;color:var(--mute)}
+.body{flex:1;min-height:0;display:flex;flex-direction:column}
+.screen{position:relative;flex:none;margin:0 16px;aspect-ratio:var(--ar,16/9);max-height:42dvh;border-radius:12px;overflow:hidden;background:#000;box-shadow:0 0 0 1px var(--line);touch-action:none}
+.screen iframe,.screen img{position:absolute;inset:0;width:100%;height:100%;border:0;pointer-events:none;object-fit:contain}
+.screen canvas{position:absolute;inset:0;width:100%;height:100%}
+.screen .msg{position:absolute;inset:0;display:grid;place-items:center;padding:12px;color:var(--mute);font-size:15px;text-align:center;pointer-events:none}
+.panel{flex:1;min-height:0;display:flex;flex-direction:column}
+.tabs{display:flex;gap:4px;margin:12px 16px 0;padding:4px;border-radius:12px;background:var(--card)}
+.tabs button{flex:1;height:40px;border-radius:9px;background:none;color:var(--mute);font-size:15px;font-weight:500}
+.tabs button.on{background:#34353D;color:var(--fg)}
+main{flex:1;min-height:0;display:flex;flex-direction:column;gap:12px;padding:12px 16px 16px}
+section{flex:1;min-height:0;display:none;flex-direction:column;gap:12px}
+section.on{display:flex}
+.notes{flex:1;min-height:80px;overflow:auto;padding:14px 16px;border-radius:12px;background:var(--card);font-size:var(--nfs,18px);line-height:1.7;white-space:pre-wrap;-webkit-user-select:text;user-select:text}
+.notes.none{color:var(--mute)}
+.row{display:flex;gap:10px}
+.row button{flex:1;height:48px;border-radius:12px;background:var(--card);font-size:15px;font-weight:500}
+.row button.on{background:var(--fg);color:var(--bg)}
+.nav{display:grid;grid-template-columns:1fr 2fr;gap:10px}
+.nav button{height:64px;border-radius:14px;background:var(--card);font-size:18px;font-weight:600}
+.nav .fwd{background:var(--go);color:var(--go-fg)}
+.nav button:active,.row button:active{transform:scale(.97)}
+.hint{color:var(--mute);font-size:15px;text-align:center}
+.inks{display:flex;justify-content:center;gap:14px}
+.inks button{width:38px;height:38px;border-radius:50%;border:2px solid rgba(255,255,255,.25)}
+.inks button.sel{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--fg)}
+.pages{flex:1;min-height:0;overflow:auto;display:grid;grid-template-columns:1fr 1fr;gap:8px;align-content:start}
+.pages button{display:flex;gap:8px;align-items:flex-start;min-height:64px;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--card);font-size:15px;line-height:1.4;text-align:left}
+.pages button b{flex:none;font:600 15px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--mute)}
+.pages button.cur{border-color:var(--acc)}.pages button.cur b{color:var(--acc)}
+#join{flex:1;display:none;flex-direction:column;justify-content:center;gap:16px;padding:24px}
+#join h1{font-size:24px}#join p{color:var(--mute)}#join .err{color:#FF8A80;min-height:1.5em}
+#join input{height:56px;padding:0 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);font:600 24px/1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.3em;text-align:center}
+#join button{height:52px;border-radius:12px;background:var(--go);color:var(--go-fg);font-size:17px;font-weight:600}
+body.join #join{display:flex}body.join .body,body.join .top{display:none}
+@media (orientation:landscape) and (min-width:560px){
+  .body{flex-direction:row}.screen{flex:1.25;align-self:flex-start;max-height:none;margin:0 0 16px 16px}.panel{flex:1}.tabs{margin-top:0}}
+</style></head>
+<body>
+<div class="top"><span class="led" id="led"></span><span class="name" id="name">連線中…</span><span class="num" id="num">-- / --</span><button class="clock" id="clock" title="點一下歸零">00:00</button></div>
+<div class="body">
+  <div class="screen" id="screen"><div id="view"></div><canvas id="ink"></canvas><div class="msg" id="msg"></div></div>
+  <div class="panel">
+    <nav class="tabs" id="tabs"><button data-tab="page" class="on">翻頁</button><button data-tab="laser">雷射筆</button><button data-tab="pen">畫筆</button><button data-tab="list">總覽</button></nav>
+    <main>
+      <section data-tab="page" class="on"><div class="notes" id="notes"></div>
+        <div class="row"><button id="dark">黑屏</button><button id="smaller" aria-label="講稿字變小">A−</button><button id="bigger" aria-label="講稿字變大">A+</button><button id="peek" class="on">預覽</button></div></section>
+      <section data-tab="laser"><p class="hint">在上面的畫面按住移動手指，大螢幕上就會出現紅點；放開就消失。</p></section>
+      <section data-tab="pen"><div class="inks" id="inks"></div><div class="row"><button id="undo">復原</button><button id="wipe">清除這頁</button></div>
+        <p class="hint">在上面的畫面寫字，大螢幕會同步顯示。</p></section>
+      <section data-tab="list"><div class="pages" id="pages"></div></section>
+      <div class="nav"><button id="back">‹ 上一頁</button><button class="fwd" id="fwd">下一頁 ›</button></div>
+    </main>
+  </div>
+</div>
+<div id="join"><h1>DotCue 遙控器</h1><p>在電腦上的簡報按 M（PowerPoint 請看 DotCue 視窗），用手機相機掃描 QR Code；也可以輸入畫面上的 6 位數配對碼。</p>
+  <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000"><p class="err" id="err"></p><button id="connect">連線</button></div>
+<script>
+'use strict';
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const keep=(k,v)=>{try{if(v===undefined)return localStorage.getItem('dotcue-'+k);localStorage.setItem('dotcue-'+k,v)}catch(_){}};
+const two=n=>String(n).padStart(2,'0'),tap=()=>navigator.vibrate&&navigator.vibrate(8);
+const html=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const INKS=['#FF3B30','#FFCC00','#0A84FF','#34C759','#FFFFFF','#111111'];
+let code=(location.hash.match(/\d{6}/)||[])[0],S={},tab='page',deckOnline=false,es=null,opened=false;
+let preview=keep('peek')!=='off',ink=INKS[0],start=Date.now();
+
+/* 指令依序送出；連續的雷射筆位置只送最新的，連續的筆跡合併成一筆 */
+const queue=[];let sending=false;
+function send(m){const last=queue[queue.length-1];
+  if(last&&m.t==='laser'&&!m.off&&last.t==='laser'&&!last.off)queue[queue.length-1]=m;
+  else if(last&&m.t==='pen'&&m.a==='move'&&last.t==='pen'&&last.a==='move')last.pts.push(...m.pts);
+  else queue.push(m);
+  flush()}
+function flush(){if(sending||!queue.length)return;sending=true;const m=queue.shift();
+  fetch(`/api/s/${code}/cmd`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(m)})
+    .catch(()=>{}).finally(()=>{sending=false;flush()})}
+const key=k=>{tap();send({t:'key',k})};
+
+function join(){document.body.classList.remove('join');history.replaceState(null,'','#'+code);opened=false;
+  es=new EventSource(`/api/s/${code}/events?role=remote`);
+  es.onopen=()=>{opened=true;status()};
+  es.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(_){return}
+    if(m.t==='state'){const moved=m.deck!==S.deck||m.thumbs!==S.thumbs;S=m;render(moved)}
+    else if(m.t==='deck'){deckOnline=m.online;status()}};
+  es.onerror=()=>{if(es.readyState===2){es.close();
+      if(!opened){leave('找不到這個配對碼，請確認電腦上顯示的號碼。');return}
+      setTimeout(join,2000)}
+    status()}}
+function leave(why){es&&es.close();es=null;code='';history.replaceState(null,'','#');document.body.classList.add('join');$('#err').textContent=why||''}
+function status(){const live=es&&es.readyState===1;$('#led').className='led'+(live&&deckOnline?' ok':live?' wait':'');
+  $('#name').textContent=!live?'連線中斷，重新連線中…':!deckOnline?'等待電腦上的簡報…':(S.title||'簡報')}
+
+/* 畫面預覽：HTML 簡報開一個只換頁碼的獨立副本；PowerPoint 用投影片縮圖 */
+function view(reload){const box=$('#view');
+  if(!preview){box.innerHTML='';$('#msg').textContent='預覽已關閉';return}
+  if(S.thumbs){$('#msg').textContent='';let img=box.querySelector('img');
+    if(!img||reload){box.innerHTML='';img=document.createElement('img');img.alt='';box.appendChild(img)}
+    const src=`${S.thumbs}${S.page||1}.png`;if(img.dataset.src!==src){img.src=src;img.dataset.src=src}return}
+  if(!S.deck){box.innerHTML='';$('#msg').textContent=S.kind==='ppt'?'正在產生投影片縮圖…':'';return}
+  $('#msg').textContent='';let f=box.querySelector('iframe');const src=`${S.deck}?presenter-preview#${S.page}`;
+  if(!f||reload){box.innerHTML='';f=document.createElement('iframe');f.tabIndex=-1;box.appendChild(f)}
+  if(f.dataset.src!==src){f.src=src;f.dataset.src=src}}
+
+/* 手機上的筆跡只給自己看寫了什麼；大螢幕上的筆跡由簡報畫 */
+const cv=$('#ink'),g=cv.getContext('2d'),strokes={};let stroke=null,dot=null,frame=0;
+const mine=()=>strokes[S.page]||(strokes[S.page]=[]);
+function fit(){const r=cv.getBoundingClientRect(),k=Math.min(2,devicePixelRatio||1);cv.width=r.width*k;cv.height=r.height*k;paint()}
+function paint(){frame=0;const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lineCap=g.lineJoin='round';
+  for(const s of strokes[S.page]||[]){g.strokeStyle=s.c;g.lineWidth=Math.max(2,W/1920*6);g.beginPath();
+    s.pts.forEach(([x,y],i)=>i?g.lineTo(x*W,y*H):g.moveTo(x*W,y*H));if(s.pts.length===1)g.lineTo(s.pts[0][0]*W+.5,s.pts[0][1]*H);g.stroke()}
+  if(dot){const r=g.createRadialGradient(dot[0]*W,dot[1]*H,0,dot[0]*W,dot[1]*H,18);r.addColorStop(0,'rgba(255,60,60,.95)');r.addColorStop(1,'rgba(255,0,0,0)');
+    g.fillStyle=r;g.beginPath();g.arc(dot[0]*W,dot[1]*H,18,0,7);g.fill()}}
+const repaint=()=>{if(!frame)frame=requestAnimationFrame(paint)};
+
+function render(moved){status();const n=S.n||0;$('#num').textContent=two(S.page||0)+' / '+two(n);
+  if(S.aspect>0)document.documentElement.style.setProperty('--ar',String(S.aspect));
+  const note=(S.notes||[])[(S.page||1)-1];$('#notes').textContent=note||'（這頁沒有備註）';$('#notes').classList.toggle('none',!note);
+  $('#dark').classList.toggle('on',!!S.blank);$('#dark').textContent=S.blank?'恢復畫面':'黑屏';
+  const T=S.titles||[];$('#pages').innerHTML=Array.from({length:n},(_,i)=>`<button data-n="${i+1}" class="${i+1===S.page?'cur':''}"><b>${two(i+1)}</b><span>${html(T[i]||'')}</span></button>`).join('');
+  view(moved);requestAnimationFrame(fit)}
+
+/* 觸控：翻頁分頁左右滑動翻頁；雷射筆、畫筆在畫面上操作 */
+const scr=$('#screen');let x0=0,y0=0;
+const at=e=>{const r=scr.getBoundingClientRect();return[Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
+scr.addEventListener('pointerdown',e=>{scr.setPointerCapture(e.pointerId);const p=at(e);x0=e.clientX;y0=e.clientY;
+  if(tab==='laser'){dot=p;send({t:'laser',x:p[0],y:p[1]});repaint()}
+  else if(tab==='pen'){stroke={c:ink,pts:[p]};mine().push(stroke);send({t:'pen',a:'down',c:ink,pts:[p]});repaint()}});
+scr.addEventListener('pointermove',e=>{if(!scr.hasPointerCapture(e.pointerId))return;const p=at(e);
+  if(tab==='laser'){dot=p;send({t:'laser',x:p[0],y:p[1]});repaint()}
+  else if(tab==='pen'&&stroke){stroke.pts.push(p);send({t:'pen',a:'move',pts:[p]});repaint()}});
+const lift=e=>{if(tab==='laser'){dot=null;send({t:'laser',off:1});repaint()}
+  else if(tab==='pen'&&stroke){stroke=null;send({t:'pen',a:'up',pts:[]})}
+  else if(tab==='page'){const dx=e.clientX-x0,dy=e.clientY-y0;if(Math.abs(dx)>40&&Math.abs(dx)>Math.abs(dy))key(dx<0?'ArrowRight':'ArrowLeft')}};
+scr.addEventListener('pointerup',lift);scr.addEventListener('pointercancel',lift);
+
+/* 按鈕 */
+$('#tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tab=b.dataset.tab;
+  $$('#tabs button').forEach(x=>x.classList.toggle('on',x===b));$$('section').forEach(s=>s.classList.toggle('on',s.dataset.tab===tab));
+  $('#msg').textContent=tab==='laser'?'在這裡按住移動':tab==='pen'?'在這裡寫字':preview?'':'預覽已關閉';
+  if(tab==='list'){const c=$('#pages .cur');if(c)c.scrollIntoView({block:'nearest'})}});
+$('#fwd').onclick=()=>key('ArrowRight');$('#back').onclick=()=>key('ArrowLeft');
+$('#dark').onclick=()=>{tap();send({t:'blank',m:S.blank?'':'b'})};
+$('#pages').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tap();send({t:'go',n:+b.dataset.n});$('#tabs button[data-tab=page]').click()});
+$('#inks').innerHTML=INKS.map(c=>`<button data-c="${c}" style="background:${c}" aria-label="筆的顏色"></button>`).join('');
+const pick=c=>{ink=c;$$('#inks button').forEach(b=>b.classList.toggle('sel',b.dataset.c===c))};pick(ink);
+$('#inks').addEventListener('click',e=>{const b=e.target.closest('button');if(b)pick(b.dataset.c)});
+$('#undo').onclick=()=>{tap();mine().pop();repaint();send({t:'undo'})};
+$('#wipe').onclick=()=>{tap();strokes[S.page]=[];repaint();send({t:'clear'})};
+let size=+(keep('nfs')||18);const font=()=>document.documentElement.style.setProperty('--nfs',size+'px');font();
+$('#bigger').onclick=()=>{size=Math.min(34,size+2);keep('nfs',size);font()};$('#smaller').onclick=()=>{size=Math.max(14,size-2);keep('nfs',size);font()};
+$('#peek').classList.toggle('on',preview);$('#peek').onclick=()=>{preview=!preview;keep('peek',preview?'on':'off');$('#peek').classList.toggle('on',preview);view(true)};
+$('#clock').onclick=()=>{start=Date.now()};
+setInterval(()=>{const s=Math.floor((Date.now()-start)/1000);$('#clock').textContent=two(Math.floor(s/60))+':'+two(s%60)},500);
+addEventListener('resize',fit);fit();
+const go=()=>{const v=$('#code').value.replace(/\D/g,'');if(v.length===6){code=v;join()}else $('#err').textContent='請輸入 6 位數配對碼'};
+$('#connect').onclick=go;$('#code').addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+if(code)join();else document.body.classList.add('join');
+</script></body></html>

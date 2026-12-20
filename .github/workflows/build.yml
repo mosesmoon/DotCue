@@ -1,0 +1,161 @@
+name: build
+
+# Every push to main and every pull request: check on all three systems, then package.
+# A tag such as v0.1.0 also publishes a GitHub Release with the three packages.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "value=$(if [[ $GITHUB_REF == refs/tags/v* ]]; then echo "${GITHUB_REF_NAME}"; else echo "dev-${GITHUB_SHA::7}"; fi)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --release --locked
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          # The release build is a windowed program: check it can still print to a terminal,
+          # then serve a deck and ask the server for it.
+          $out = & target\release\dotcue.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "dotcue exited with $LASTEXITCODE" }
+          if ($out -notmatch 'DotCue') { throw "no help text: '$out'" }
+          Set-Content smoke.html '<title>smoke</title>'
+          $p = Start-Process target\release\dotcue.exe -ArgumentList '--serve','smoke.html','--local','--no-browser','--port','18765' -PassThru
+          Start-Sleep -Seconds 3
+          $info = Invoke-RestMethod http://127.0.0.1:18765/api/info
+          Stop-Process $p
+          if ($info.port -ne 18765) { throw "unexpected /api/info: $info" }
+          $info
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $name = "dotcue-${{ steps.version.outputs.value }}-windows-x86_64"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/dotcue.exe "dist/$name/"
+          Copy-Item README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: version
+        run: echo "value=$(if [[ $GITHUB_REF == refs/tags/v* ]]; then echo "${GITHUB_REF_NAME}"; else echo "dev-${GITHUB_SHA::7}"; fi)" >> "$GITHUB_OUTPUT"
+      - name: Build and package
+        run: scripts/package-macos.sh "${{ steps.version.outputs.value }}"
+      - name: Smoke test
+        run: |
+          lipo -archs dist/DotCue.app/Contents/MacOS/dotcue
+          dist/DotCue.app/Contents/MacOS/dotcue --help | grep -q DotCue
+          echo '<title>smoke</title>' > smoke.html
+          dist/DotCue.app/Contents/MacOS/dotcue --serve smoke.html --local --no-browser --port 18765 &
+          sleep 3
+          curl -fsS http://127.0.0.1:18765/api/info
+          kill %1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    needs: check
+    # The oldest supported runner: the AppImage then runs on systems with glibc 2.35 or newer.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: version
+        run: echo "value=$(if [[ $GITHUB_REF == refs/tags/v* ]]; then echo "${GITHUB_REF_NAME}"; else echo "dev-${GITHUB_SHA::7}"; fi)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: scripts/package-appimage.sh "${{ steps.version.outputs.value }}"
+      - name: Smoke test
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          dist/dotcue-*.AppImage --help | grep -q DotCue
+          echo '<title>smoke</title>' > smoke.html
+          dist/dotcue-*.AppImage --serve smoke.html --local --no-browser --port 18765 &
+          sleep 3
+          curl -fsS http://127.0.0.1:18765/api/info
+          kill %1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/dotcue-*.AppImage
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true

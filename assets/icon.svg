@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- DotCue 圖示：投影片上的雷射紅點，左下是遙控用的手機 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#27347F"/>
+      <stop offset="1" stop-color="#0B1030"/>
+    </linearGradient>
+    <linearGradient id="slide" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4E9FA"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0" stop-color="#FF5A4E" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#FF5A4E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="phone" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7FDBFF"/>
+      <stop offset="1" stop-color="#3AA7E0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
+  <!-- 投影片 -->
+  <rect x="236" y="214" width="604" height="408" rx="40" fill="url(#slide)"/>
+  <rect x="300" y="282" width="250" height="34" rx="17" fill="#27347F" opacity=".85"/>
+  <rect x="300" y="352" width="190" height="22" rx="11" fill="#9AA6CF"/>
+  <rect x="300" y="398" width="150" height="22" rx="11" fill="#9AA6CF"/>
+  <!-- 雷射紅點 -->
+  <circle cx="660" cy="470" r="150" fill="url(#glow)"/>
+  <circle cx="660" cy="470" r="62" fill="#FF3B30"/>
+  <circle cx="644" cy="452" r="20" fill="#FFFFFF" opacity=".55"/>
+  <!-- 手機與訊號 -->
+  <path d="M396 694 q60 -78 150 -112" fill="none" stroke="#7FDBFF" stroke-width="22" stroke-linecap="round" opacity=".9"/>
+  <path d="M432 760 q92 -118 218 -170" fill="none" stroke="#7FDBFF" stroke-width="22" stroke-linecap="round" opacity=".55"/>
+  <rect x="172" y="620" width="196" height="318" rx="40" fill="url(#phone)"/>
+  <rect x="196" y="664" width="148" height="214" rx="14" fill="#0B1030"/>
+  <circle cx="300" cy="752" r="22" fill="#FF3B30"/>
+  <rect x="246" y="902" width="48" height="10" rx="5" fill="#0B1030" opacity=".6"/>
+</svg>
