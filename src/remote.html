@@ -48,6 +48,19 @@ section.on{display:flex}
 #join input{height:56px;padding:0 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--fg);font:600 24px/1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:.3em;text-align:center}
 #join button{height:52px;border-radius:12px;background:var(--go);color:var(--go-fg);font-size:17px;font-weight:600}
 body.join #join{display:flex}body.join .body,body.join .top{display:none}
+.styles{display:flex;gap:8px}
+.styles button{flex:1;height:44px;display:flex;align-items:center;justify-content:center;gap:6px;border:2px solid transparent;border-radius:12px;background:var(--card);font-size:15px}
+.styles button.sel{border-color:var(--fg)}
+.styles i{flex:none;width:14px;height:14px;border-radius:50%}.styles i.ring{border:2px solid #fff;background:rgba(255,255,255,.2)}
+section[data-tab=laser]{overflow-y:auto}section[data-tab=laser]>*{flex:none}
+.aimrow{display:flex;gap:10px;flex:1 0 auto!important;min-height:84px;max-height:150px}
+.aim{flex:1;border:1px solid var(--line);border-radius:16px;background:var(--card);font-size:20px;font-weight:600;touch-action:none;-webkit-touch-callout:none}
+.aim.hold{background:var(--acc);border-color:var(--acc);color:var(--go-fg)}.aim:disabled{opacity:.5}
+.re{width:92px;border-radius:16px;background:var(--card);font-size:15px;font-weight:500}.re:active{transform:scale(.97)}
+.sens{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--mute)}.sens input{flex:1;min-width:0;accent-color:var(--acc)}.sens output{min-width:3.2em;text-align:right;font-variant-numeric:tabular-nums}
+.ask{padding:12px 14px;border-radius:12px;background:var(--card);font-size:15px}.ask p{margin-bottom:10px}
+.warn{color:#FFB4A9}
+[hidden]{display:none!important}
 @media (orientation:landscape) and (min-width:560px){
   .body{flex-direction:row}.screen{flex:1.25;align-self:flex-start;max-height:none;margin:0 0 16px 16px}.panel{flex:1}.tabs{margin-top:0}}
 </style></head>
@@ -60,7 +73,13 @@ body.join #join{display:flex}body.join .body,body.join .top{display:none}
     <main>
       <section data-tab="page" class="on"><div class="notes" id="notes"></div>
         <div class="row"><button id="dark">黑屏</button><button id="smaller" aria-label="講稿字變小">A−</button><button id="bigger" aria-label="講稿字變大">A+</button><button id="peek" class="on">預覽</button></div></section>
-      <section data-tab="laser"><p class="hint">在上面的畫面按住移動手指，大螢幕上就會出現紅點；放開就消失。</p></section>
+      <section data-tab="laser">
+        <div class="styles" id="styles" hidden><button data-s="r"><i style="background:#FF1010"></i>紅</button><button data-s="g"><i style="background:#39FF14"></i>綠</button><button data-s="b"><i style="background:#1040FF"></i>藍</button><button data-s="spot"><i class="ring"></i>聚光</button></div>
+        <div class="aimrow"><button class="aim" id="aim" type="button">按住指向</button><button class="re" id="recenter" type="button">回到中央</button></div>
+        <label class="sens">靈敏度<input type="range" id="sens" min="0.5" max="3" step="0.1"><output id="sensv"></output></label>
+        <div class="ask" id="gask" hidden><p>會切換到加密連線。手機會出現憑證警告，請選擇「進階」→「繼續前往」。</p><div class="row"><button id="gno" type="button">取消</button><button id="gyes" class="on" type="button">繼續</button></div></div>
+        <p class="hint warn" id="gmsg" hidden></p>
+        <p class="hint">在上面的畫面按住移動手指，或按住上方按鈕、轉動手機來指向；放開就消失。</p></section>
       <section data-tab="pen"><div class="inks" id="inks"></div><div class="row"><button id="undo">復原</button><button id="wipe">清除這頁</button></div>
         <p class="hint">在上面的畫面寫字，大螢幕會同步顯示。</p></section>
       <section data-tab="list"><div class="pages" id="pages"></div></section>
@@ -94,7 +113,7 @@ const key=k=>{tap();send({t:'key',k})};
 
 function join(){document.body.classList.remove('join');history.replaceState(null,'','#'+code);opened=false;
   es=new EventSource(`/api/s/${code}/events?role=remote`);
-  es.onopen=()=>{opened=true;status()};
+  es.onopen=()=>{opened=true;status();loadInfo(es)};
   es.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(_){return}
     if(m.t==='state'){const moved=m.deck!==S.deck||m.thumbs!==S.thumbs;S=m;render(moved)}
     else if(m.t==='deck'){deckOnline=m.online;status()}
@@ -108,7 +127,7 @@ function join(){document.body.classList.remove('join');history.replaceState(null
     status()}}
 /* 被踢掉、被封鎖、找不到配對碼：回到輸入畫面，不再自動重連；要重新輸入或重新掃描才會再連 */
 const BLOCKED='這台裝置已被封鎖，請洽主持人。';
-function leave(why){es&&es.close();es=null;code='';S={};deckOnline=false;queue.length=0;
+function leave(why){es&&es.close();es=null;code='';S={};deckOnline=false;queue.length=0;gy.hold=false;dot=null;aimUI();
   history.replaceState(null,'','#');document.body.classList.add('join');$('#code').value='';$('#err').textContent=why||''}
 function status(){const live=es&&es.readyState===1;$('#led').className='led'+(live&&deckOnline?' ok':live?' wait':'');
   $('#name').textContent=!live?'連線中斷，重新連線中…':!deckOnline?'等待電腦上的簡報…':(S.title||'簡報')}
@@ -131,8 +150,10 @@ function fit(){const r=cv.getBoundingClientRect(),k=Math.min(2,devicePixelRatio|
 function paint(){frame=0;const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lineCap=g.lineJoin='round';
   for(const s of strokes[S.page]||[]){g.strokeStyle=s.c;g.lineWidth=Math.max(2,W/1920*6);g.beginPath();
     s.pts.forEach(([x,y],i)=>i?g.lineTo(x*W,y*H):g.moveTo(x*W,y*H));if(s.pts.length===1)g.lineTo(s.pts[0][0]*W+.5,s.pts[0][1]*H);g.stroke()}
-  if(dot){const r=g.createRadialGradient(dot[0]*W,dot[1]*H,0,dot[0]*W,dot[1]*H,18);r.addColorStop(0,'rgba(255,60,60,.95)');r.addColorStop(1,'rgba(255,0,0,0)');
-    g.fillStyle=r;g.beginPath();g.arc(dot[0]*W,dot[1]*H,18,0,7);g.fill()}}
+  if(dot){const x=dot[0]*W,y=dot[1]*H,k=sty();g.beginPath();
+    if(k==='spot'){g.arc(x,y,15,0,7);g.fillStyle='rgba(255,255,255,.18)';g.fill();g.strokeStyle='rgba(255,255,255,.95)';g.lineWidth=3;g.stroke()}
+    else{const c=COL[k]||COL.r,r=g.createRadialGradient(x,y,0,x,y,18);r.addColorStop(0,c+'F2');r.addColorStop(1,c+'00');
+      g.fillStyle=r;g.arc(x,y,18,0,7);g.fill()}}}
 const repaint=()=>{if(!frame)frame=requestAnimationFrame(paint)};
 
 function render(moved){status();const n=S.n||0;$('#num').textContent=two(S.page||0)+' / '+two(n);
@@ -140,24 +161,92 @@ function render(moved){status();const n=S.n||0;$('#num').textContent=two(S.page|
   const note=(S.notes||[])[(S.page||1)-1];$('#notes').textContent=note||'（這頁沒有備註）';$('#notes').classList.toggle('none',!note);
   $('#dark').classList.toggle('on',!!S.blank);$('#dark').textContent=S.blank?'恢復畫面':'黑屏';
   const T=S.titles||[];$('#pages').innerHTML=Array.from({length:n},(_,i)=>`<button data-n="${i+1}" class="${i+1===S.page?'cur':''}"><b>${two(i+1)}</b><span>${html(T[i]||'')}</span></button>`).join('');
-  view(moved);requestAnimationFrame(fit)}
+  styles();view(moved);requestAnimationFrame(fit)}
 
 /* 觸控：翻頁分頁左右滑動翻頁；雷射筆、畫筆在畫面上操作 */
 const scr=$('#screen');let x0=0,y0=0;
 const at=e=>{const r=scr.getBoundingClientRect();return[Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
 scr.addEventListener('pointerdown',e=>{scr.setPointerCapture(e.pointerId);const p=at(e);x0=e.clientX;y0=e.clientY;
-  if(tab==='laser'){dot=p;send({t:'laser',x:p[0],y:p[1]});repaint()}
+  if(tab==='laser'){dot=p;send(pt(p));repaint()}
   else if(tab==='pen'){stroke={c:ink,pts:[p]};mine().push(stroke);send({t:'pen',a:'down',c:ink,pts:[p]});repaint()}});
 scr.addEventListener('pointermove',e=>{if(!scr.hasPointerCapture(e.pointerId))return;const p=at(e);
-  if(tab==='laser'){dot=p;send({t:'laser',x:p[0],y:p[1]});repaint()}
+  if(tab==='laser'){dot=p;send(pt(p));repaint()}
   else if(tab==='pen'&&stroke){stroke.pts.push(p);send({t:'pen',a:'move',pts:[p]});repaint()}});
 const lift=e=>{if(tab==='laser'){dot=null;send({t:'laser',off:1});repaint()}
   else if(tab==='pen'&&stroke){stroke=null;send({t:'pen',a:'up',pts:[]})}
   else if(tab==='page'){const dx=e.clientX-x0,dy=e.clientY-y0;if(Math.abs(dx)>40&&Math.abs(dx)>Math.abs(dy))key(dx<0?'ArrowRight':'ArrowLeft')}};
 scr.addEventListener('pointerup',lift);scr.addEventListener('pointercancel',lift);
 
+/* 指標樣式：只有覆蓋層可用時才顯示選項；不可用時指令不帶 s（等同紅色，與舊簡報相容） */
+const COL={r:'#FF1010',g:'#39FF14',b:'#1040FF'},STY=['r','g','b','spot'];
+let info={https:null,overlay:false},style=STY.includes(keep('style'))?keep('style'):'r';
+function loadInfo(cur){return fetch('/api/info',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null).then(j=>{if(cur&&es!==cur)return info;
+  const h=j?+j.https:0;info={https:h>0&&h<65536?Math.floor(h):null,overlay:!!j&&j.overlay===true};styles();return info})}
+function avail(){const l=S.kind==='ppt'?(Array.isArray(S.pointer)?S.pointer:[]):info.overlay?STY:[];return STY.filter(x=>l.includes(x))}
+function sty(){const a=avail();return a.length?(a.includes(style)?style:a[0]):''}
+function styles(){const a=avail(),s=sty();$('#styles').hidden=!a.length;
+  $$('#styles button').forEach(b=>{b.hidden=!a.includes(b.dataset.s);b.classList.toggle('sel',b.dataset.s===s)});repaint()}
+function pt(p){const m={t:'laser',x:p[0],y:p[1]},s=sty();if(s)m.s=s;return m}
+$('#styles').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tap();style=b.dataset.s;keep('style',style);styles()});
+
+/* 體感：按住時用 rotationRate 積分做相對移動（放開後位置保留，下次從那裡繼續） */
+const secure=window.isSecureContext===true,hasDM='DeviceMotionEvent' in window,needPerm=hasDM&&typeof DeviceMotionEvent.requestPermission==='function';
+const gy={on:false,got:false,dead:false,perm:false,probe:0,hold:false,pid:-1,gv:null,t:0,sent:0,P:[.5,.5],Q:[.5,.5]};
+const BASE=50,DEAD=1.2,TAU=.03,GAP=28; /* 靈敏度 1.0＝轉 50° 掃過整個畫面寬；死區 1.2°/s；平滑時間常數 30ms；送出間隔 28ms（約 30Hz） */
+let sens=Math.min(3,Math.max(.5,+keep('gyro')||1));
+if(secure&&!hasDM)gy.dead=true;
+const aim=$('#aim'),dp=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],clamp=v=>Math.min(1,Math.max(0,v));
+/* 裝置座標：x 向右、y 向上、z 垂直螢幕朝外；rotationRate 的 beta/gamma/alpha 依序是繞 x/y/z 的角速度。
+   依畫面轉向列出「畫面往上」U 與「畫面往右」R 在裝置座標中的方向（window.orientation 的 -90 等於 270） */
+const ORI={0:[[0,1,0],[1,0,0]],90:[[1,0,0],[0,-1,0]],180:[[0,-1,0],[-1,0,0]],270:[[-1,0,0],[0,1,0]]};
+function angle(){const o=screen.orientation,a=o&&typeof o.angle==='number'?o.angle:(+window.orientation||0);return((Math.round(a/90)*90)%360+360)%360}
+function gmode(){return gy.dead?'dead':(!secure||!hasDM)?'https':needPerm&&!gy.perm?'perm':'ready'}
+function aimUI(){const m=gmode();aim.disabled=m==='dead';aim.classList.toggle('hold',gy.hold);
+  aim.textContent=m==='dead'?'無法使用體感':m==='ready'?(gy.hold?'指向中…':'按住指向'):'啟用體感'}
+function gmsg(t){const el=$('#gmsg');el.textContent=t||'';el.hidden=!t}
+function listen(){if(gy.on)return;gy.on=true;gy.got=false;gy.gv=null;addEventListener('devicemotion',onMotion);
+  gy.probe=setTimeout(()=>{if(gy.got)return;unlisten();gy.dead=true;stopAim();gmsg('這支手機沒有提供陀螺儀資料，請改用手指在上方畫面操作。');aimUI()},3000)}
+function unlisten(){removeEventListener('devicemotion',onMotion);gy.on=false;clearTimeout(gy.probe)}
+function onMotion(e){const r=e.rotationRate;if(!r||(r.alpha==null&&r.beta==null&&r.gamma==null))return;
+  if(!gy.got){gy.got=true;clearTimeout(gy.probe)}
+  const a=e.accelerationIncludingGravity;
+  if(a&&a.x!=null&&a.y!=null&&a.z!=null){const v=[a.x,a.y,a.z];if(!gy.gv)gy.gv=v;else for(let i=0;i<3;i++)gy.gv[i]+=(v[i]-gy.gv[i])*.15}
+  if(!gy.hold)return;
+  const now=e.timeStamp||performance.now();let dt=gy.t?(now-gy.t)/1000:0;gy.t=now;
+  if(!(dt>0)){const iv=+e.interval;dt=iv>0?(iv<1?iv:iv/1000):0}
+  if(!(dt>0)||dt>.1)return;
+  const[U,R]=ORI[angle()],w=[r.beta||0,r.gamma||0,r.alpha||0],v=gy.gv;let u;
+  /* 偏航軸取「鉛直向上」：用低通後的重力方向，並依畫面上方與螢幕朝外的分量統一正負號（各平台重力正負號不一致） */
+  if(v&&Math.hypot(v[0],v[1],v[2])>2){const n=Math.hypot(v[0],v[1],v[2]),s=dp(v,U)+v[2]>=0?1:-1;u=[s*v[0]/n,s*v[1]/n,s*v[2]/n]}
+  else u=[U[0]*.6,U[1]*.6,U[2]*.6+.8];
+  const dz=x=>Math.abs(x)<DEAD?0:x-Math.sign(x)*DEAD,yaw=dp(w,u),pitch=dp(w,R),k=sens/BASE,ar=S.aspect>0?S.aspect:16/9,P=gy.P,Q=gy.Q;
+  P[0]=clamp(P[0]-dz(yaw)*dt*k);P[1]=clamp(P[1]-dz(pitch)*dt*k*ar); /* 往右轉→x 增加；抬頭→y 減少 */
+  const f=1-Math.exp(-dt/TAU);Q[0]+=(P[0]-Q[0])*f;Q[1]+=(P[1]-Q[1])*f;
+  dot=Q.slice();repaint();const t=performance.now();if(t-gy.sent>=GAP){gy.sent=t;send(pt(Q))}}
+function startAim(e){if(gy.hold)return;gy.hold=true;gy.pid=e.pointerId;gy.t=0;gy.Q=gy.P.slice();gy.sent=performance.now();
+  dot=gy.Q.slice();send(pt(dot));repaint();aimUI()}
+function stopAim(){if(!gy.hold)return;gy.hold=false;dot=null;send({t:'laser',off:1});repaint();aimUI()}
+aim.addEventListener('pointerdown',e=>{if(gmode()!=='ready'||e.button>0)return;e.preventDefault();
+  try{aim.setPointerCapture(e.pointerId)}catch(_){}tap();listen();startAim(e)});
+['pointerup','pointercancel','lostpointercapture'].forEach(t=>aim.addEventListener(t,e=>{if(e.pointerId===gy.pid)stopAim()}));
+aim.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopAim()});addEventListener('pagehide',stopAim);addEventListener('blur',stopAim);
+/* 啟用要在 click（使用者啟動）裡做：iOS 不認 pointerdown 當作使用者啟動 */
+aim.addEventListener('click',()=>{const m=gmode();gmsg('');if(m==='https')askHttps();else if(m==='perm')askPerm()});
+function askHttps(){loadInfo().then(i=>{if(i.https)$('#gask').hidden=false;else gmsg('這台電腦沒有開啟加密連線，無法使用體感')})}
+function askPerm(){const deny=()=>{gmsg('體感權限被拒絕。iOS 請到「設定 → Safari → 動作與方向存取」重新允許，再回到這裡重新整理頁面。');aimUI()};let p;
+  try{p=DeviceMotionEvent.requestPermission()}catch(_){p=Promise.reject()}
+  Promise.resolve(p).then(s=>{if(s==='granted'){gy.perm=true;listen();aimUI()}else deny()},deny)}
+$('#gno').onclick=()=>{$('#gask').hidden=true};
+$('#gyes').onclick=()=>{if(info.https&&code)location.href=`https://${location.hostname}:${info.https}/remote#${code}`};
+$('#recenter').onclick=()=>{tap();gy.P=[.5,.5];if(gy.hold){gy.Q=gy.P.slice();dot=gy.Q.slice();send(pt(dot));repaint()}};
+const sv=()=>{$('#sensv').textContent=sens.toFixed(1)+'×'};$('#sens').value=sens;sv();
+$('#sens').addEventListener('input',e=>{sens=Math.min(3,Math.max(.5,+e.target.value||1));keep('gyro',sens);sv()});
+if(gy.dead)gmsg('這個瀏覽器不支援體感，請改用手指在上方畫面操作。');
+aimUI();
+
 /* 按鈕 */
-$('#tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tab=b.dataset.tab;
+$('#tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tab=b.dataset.tab;stopAim();$('#gask').hidden=true;
   $$('#tabs button').forEach(x=>x.classList.toggle('on',x===b));$$('section').forEach(s=>s.classList.toggle('on',s.dataset.tab===tab));
   $('#msg').textContent=tab==='laser'?'在這裡按住移動':tab==='pen'?'在這裡寫字':preview?'':'預覽已關閉';
   if(tab==='list'){const c=$('#pages .cur');if(c)c.scrollIntoView({block:'nearest'})}});
