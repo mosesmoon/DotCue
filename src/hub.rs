@@ -7,7 +7,10 @@
 //! 和原版不同的地方：
 //! - 手機只能加入「已經有簡報建立過」的配對碼，猜不存在的碼會被記一次失敗，
 //!   同一個 IP 短時間內失敗太多次就暫時封鎖；
-//! - 可以從管理介面看到每支手機的 IP，踢掉或封鎖。
+//! - 可以從管理介面看到每支手機的 IP，踢掉或封鎖（手機會先收到 `{t:"kicked"}`，頁面不會自動重連）；
+//! - 手機要送指令，必須先以手機身分連上那個配對碼（本機除外）；
+//! - HTML 簡報的 Session 在所有連線離開後只保留一段時間，逾時移除；
+//!   非本機的 IP 能建立的 Session 數量有上限。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -24,6 +27,12 @@ pub const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const FAILURE_LIMIT: usize = 20;
 /// 自動封鎖多久。
 pub const AUTO_BLOCK: Duration = Duration::from_secs(10 * 60);
+/// HTML 簡報的 Session 在最後一個連線離開後保留多久（簡報重新整理、手機短暫斷線都還接得回來）。
+pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+/// 非本機的同一個 IP，最多同時擁有幾個由它以簡報身分建立的 Session。
+pub const MAX_SESSIONS_PER_IP: usize = 4;
+/// 所有 Session 的總數上限。
+pub const MAX_SESSIONS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -55,6 +64,10 @@ pub enum Refusal {
     Blocked,
     /// 沒有這個配對碼。
     UnknownCode,
+    /// 這個裝置目前沒有以手機身分連著這個配對碼（例如被踢掉了），不能送指令。
+    NotJoined,
+    /// Session 太多（每個 IP 的上限或總上限），不再建立新的。
+    TooMany,
 }
 
 struct Client {
@@ -70,9 +83,39 @@ struct Session {
     state: Map<String, Value>,
     clients: Vec<Client>,
     thumbs: Option<PathBuf>,
+    /// 以簡報身分建立這個 Session 的 IP（`create_local` 建的沒有）。
+    owner: Option<IpAddr>,
+    /// 最後一個連線離開的時間；有連線時是 `None`。
+    empty_since: Option<Instant>,
 }
 
 impl Session {
+    fn new(kind: Kind, owner: Option<IpAddr>) -> Session {
+        Session {
+            kind,
+            state: Map::new(),
+            clients: Vec::new(),
+            thumbs: None,
+            owner,
+            empty_since: None,
+        }
+    }
+
+    /// 連線減少之後呼叫：沒有任何連線了就開始計時。
+    fn note_idle(&mut self) {
+        if self.clients.is_empty() && self.empty_since.is_none() {
+            self.empty_since = Some(Instant::now());
+        }
+    }
+
+    /// 把簡報回報的狀態合併進來，轉給所有手機。
+    fn merge_state(&mut self, data: Map<String, Value>) {
+        self.state.extend(data);
+        let mut state = self.state.clone();
+        state.insert("t".into(), "state".into());
+        self.send(Role::Remote, &Value::Object(state));
+    }
+
     fn count(&self, role: Role) -> usize {
         self.clients.iter().filter(|c| c.role == role).count()
     }
@@ -142,13 +185,24 @@ struct Inner {
 type Notify = Box<dyn Fn() + Send + Sync>;
 
 /// 所有放映共用的配對中樞。多執行緒共用：伺服器、PowerPoint 控制執行緒和管理介面都會用到。
-#[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
     notify: Mutex<Option<Notify>>,
+    /// HTML Session 沒有任何連線之後保留多久（測試可以縮短）。
+    idle_ttl: Duration,
 }
 
-/// 6 位數、第一位不是 0（和模板產生配對碼的方式一樣）。
+impl Default for Hub {
+    fn default() -> Self {
+        Hub {
+            inner: Mutex::default(),
+            notify: Mutex::default(),
+            idle_ttl: IDLE_TTL,
+        }
+    }
+}
+
+/// 6 位數（模板產生的碼是 100000～999999，但任何 6 位數都接受，開頭是 0 也可以）。
 pub fn is_code(s: &str) -> bool {
     s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -165,6 +219,14 @@ fn exempt(ip: IpAddr) -> bool {
 impl Hub {
     pub fn new() -> Arc<Hub> {
         Arc::new(Hub::default())
+    }
+
+    /// 和 `new` 一樣，但自訂 HTML Session 的保留時間（測試用）。
+    pub fn with_idle_ttl(idle_ttl: Duration) -> Arc<Hub> {
+        Arc::new(Hub {
+            idle_ttl,
+            ..Hub::default()
+        })
     }
 
     /// 狀態有變化時呼叫（管理介面用來重畫）。
@@ -198,6 +260,24 @@ impl Hub {
         }
     }
 
+    /// 順手清理：移除逾時沒人連線的 HTML Session，以及已經過期的猜錯紀錄。
+    /// 沒有計時器，每次有請求進來時才做。
+    fn sweep(&self, inner: &mut Inner) {
+        let now = Instant::now();
+        let ttl = self.idle_ttl;
+        inner.sessions.retain(|_, s| {
+            if s.kind != Kind::Html || !s.clients.is_empty() {
+                return true;
+            }
+            let since = *s.empty_since.get_or_insert(now);
+            now.duration_since(since) < ttl
+        });
+        inner.failures.retain(|_, list| {
+            list.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
+            !list.is_empty()
+        });
+    }
+
     /// 記一次失敗（猜錯配對碼）。回傳這次是否觸發了自動封鎖。
     fn fail(&self, inner: &mut Inner, ip: IpAddr) -> bool {
         if exempt(ip) {
@@ -226,13 +306,26 @@ impl Hub {
             return Err(Refusal::Blocked);
         }
         let mut inner = self.lock();
-        if role == Role::Remote && !inner.sessions.contains_key(code) {
-            let blocked = self.fail(&mut inner, ip);
-            drop(inner);
-            if blocked {
-                self.changed();
+        self.sweep(&mut inner);
+        if !inner.sessions.contains_key(code) {
+            if role == Role::Remote {
+                let blocked = self.fail(&mut inner, ip);
+                drop(inner);
+                if blocked {
+                    self.changed();
+                }
+                return Err(Refusal::UnknownCode);
             }
-            return Err(Refusal::UnknownCode);
+            // 簡報要建立新的 Session：先看有沒有超過上限（不算猜錯）。
+            let mine = inner
+                .sessions
+                .values()
+                .filter(|s| s.owner == Some(ip))
+                .count();
+            if inner.sessions.len() >= MAX_SESSIONS || (!exempt(ip) && mine >= MAX_SESSIONS_PER_IP)
+            {
+                return Err(Refusal::TooMany);
+            }
         }
         inner.next_id += 1;
         let id = inner.next_id;
@@ -240,12 +333,8 @@ impl Hub {
         let session = inner
             .sessions
             .entry(code.to_owned())
-            .or_insert_with(|| Session {
-                kind: Kind::Html,
-                state: Map::new(),
-                clients: Vec::new(),
-                thumbs: None,
-            });
+            .or_insert_with(|| Session::new(Kind::Html, Some(ip)));
+        session.empty_since = None;
         if role == Role::Remote && !session.state.is_empty() {
             let mut state = session.state.clone();
             state.insert("t".into(), "state".into());
@@ -273,6 +362,7 @@ impl Hub {
         let before = session.clients.len();
         session.clients.retain(|c| c.id != id);
         if session.clients.len() != before {
+            session.note_idle();
             session.announce();
             drop(inner);
             self.changed();
@@ -280,33 +370,36 @@ impl Hub {
     }
 
     /// 簡報回報自己的狀態（頁碼、總頁數、講稿……），轉給所有手機。
+    /// 不存在的配對碼不會自動建立 Session（簡報一定是先連上 SSE 才回報狀態）。
     pub fn post_state(&self, code: &str, data: Map<String, Value>) {
         let mut inner = self.lock();
-        let session = inner
-            .sessions
-            .entry(code.to_owned())
-            .or_insert_with(|| Session {
-                kind: Kind::Html,
-                state: Map::new(),
-                clients: Vec::new(),
-                thumbs: None,
-            });
-        session.state.extend(data);
-        let mut state = session.state.clone();
-        state.insert("t".into(), "state".into());
-        session.send(Role::Remote, &Value::Object(state));
+        self.sweep(&mut inner);
+        let Some(session) = inner.sessions.get_mut(code) else {
+            return;
+        };
+        session.merge_state(data);
         drop(inner);
         self.changed();
     }
 
     /// 從網路收到的狀態回報：只接受這台電腦，或已經以簡報身分連上這個配對碼的裝置。
+    /// 配對碼不存在時回傳 `false`。
     pub fn post_state_from(&self, code: &str, data: Map<String, Value>, ip: IpAddr) -> bool {
+        let mut inner = self.lock();
+        self.sweep(&mut inner);
+        let Some(session) = inner.sessions.get_mut(code) else {
+            return false;
+        };
         let allowed = exempt(ip)
-            || self.lock().sessions.get(code).is_some_and(|s| {
-                s.kind == Kind::Html && s.clients.iter().any(|c| c.role == Role::Deck && c.ip == ip)
-            });
+            || (session.kind == Kind::Html
+                && session
+                    .clients
+                    .iter()
+                    .any(|c| c.role == Role::Deck && c.ip == ip));
         if allowed {
-            self.post_state(code, data);
+            session.merge_state(data);
+            drop(inner);
+            self.changed();
         }
         allowed
     }
@@ -317,8 +410,22 @@ impl Hub {
             return Err(Refusal::Blocked);
         }
         let mut inner = self.lock();
+        self.sweep(&mut inner);
         match inner.sessions.get(code) {
-            Some(session) => Ok(session.send(Role::Deck, &cmd)),
+            Some(session) => {
+                // 只有目前連著這個配對碼的手機（或本機）能送指令；被踢掉的裝置不行。
+                // 這不算猜錯配對碼，不會累計到封鎖。
+                let joined = exempt(ip)
+                    || session
+                        .clients
+                        .iter()
+                        .any(|c| c.role == Role::Remote && c.ip == ip);
+                if joined {
+                    Ok(session.send(Role::Deck, &cmd))
+                } else {
+                    Err(Refusal::NotJoined)
+                }
+            }
             None => {
                 let blocked = self.fail(&mut inner, ip);
                 drop(inner);
@@ -346,8 +453,6 @@ impl Hub {
         inner.sessions.insert(
             code.clone(),
             Session {
-                kind,
-                state: Map::new(),
                 clients: vec![Client {
                     id,
                     ip: IpAddr::from([127, 0, 0, 1]),
@@ -355,7 +460,7 @@ impl Hub {
                     since: SystemTime::now(),
                     tx,
                 }],
-                thumbs: None,
+                ..Session::new(kind, None)
             },
         );
         drop(inner);
@@ -385,13 +490,17 @@ impl Hub {
         }
     }
 
-    /// 斷開某一個連線（踢掉手機）。
+    /// 斷開某一個連線（踢掉手機）。手機會先收到 `{"t":"kicked"}`，之後串流才結束；
+    /// 手機頁收到後不會自動重連。
     pub fn kick(&self, id: u64) {
         let mut inner = self.lock();
         for session in inner.sessions.values_mut() {
-            let before = session.clients.len();
-            session.clients.retain(|c| c.id != id);
-            if session.clients.len() != before {
+            if let Some(pos) = session.clients.iter().position(|c| c.id == id) {
+                let client = session.clients.remove(pos);
+                if client.role == Role::Remote {
+                    let _ = client.tx.send(json!({"t": "kicked"}));
+                }
+                session.note_idle();
                 session.announce();
                 break;
             }
@@ -400,7 +509,7 @@ impl Hub {
         self.changed();
     }
 
-    /// 手動封鎖一個 IP，並斷開它的所有連線。
+    /// 手動封鎖一個 IP，並斷開它的所有連線（手機會先收到 `{"t":"kicked","blocked":true}`）。
     pub fn block(&self, ip: IpAddr) {
         if exempt(ip) {
             return;
@@ -409,8 +518,17 @@ impl Hub {
         inner.blocked.insert(ip, None);
         for session in inner.sessions.values_mut() {
             let before = session.clients.len();
-            session.clients.retain(|c| c.ip != ip);
+            session.clients.retain(|c| {
+                if c.ip != ip {
+                    return true;
+                }
+                if c.role == Role::Remote {
+                    let _ = c.tx.send(json!({"t": "kicked", "blocked": true}));
+                }
+                false
+            });
             if session.clients.len() != before {
+                session.note_idle();
                 session.announce();
             }
         }
@@ -449,7 +567,8 @@ impl Hub {
     }
 
     pub fn snapshot(&self) -> Vec<SessionInfo> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        self.sweep(&mut inner);
         let mut list: Vec<SessionInfo> = inner
             .sessions
             .iter()
@@ -615,6 +734,245 @@ mod tests {
         hub.block(LAN);
         assert_eq!(hub.snapshot()[0].remotes().count(), 0);
         assert!(hub.is_blocked(LAN));
+    }
+
+    const OTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 77));
+
+    #[test]
+    fn kick_tells_the_phone_first_and_never_the_deck() {
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("222222", Role::Deck, HOME).unwrap();
+        let (id, mut remote) = hub.subscribe("222222", Role::Remote, LAN).unwrap();
+        drain(&mut deck);
+        hub.kick(id);
+        let got = drain(&mut remote);
+        assert_eq!(got.last(), Some(&json!({"t":"kicked"})));
+        assert!(
+            drain(&mut deck).iter().all(|m| m["t"] != "kicked"),
+            "kicked goes to the phone only"
+        );
+        // 這支手機的通道在訊息送完之後就結束了
+        assert!(matches!(
+            remote.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn block_tells_the_phone_it_is_blocked() {
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("222223", Role::Deck, HOME).unwrap();
+        let (_, mut remote) = hub.subscribe("222223", Role::Remote, LAN).unwrap();
+        let (_, mut other) = hub.subscribe("222223", Role::Remote, OTHER).unwrap();
+        drain(&mut deck);
+        drain(&mut other);
+        hub.block(LAN);
+        assert_eq!(
+            drain(&mut remote).last(),
+            Some(&json!({"t":"kicked","blocked":true}))
+        );
+        assert!(drain(&mut deck).iter().all(|m| m["t"] != "kicked"));
+        assert!(
+            drain(&mut other).iter().all(|m| m["t"] != "kicked"),
+            "other phones are untouched"
+        );
+        assert_eq!(
+            hub.post_cmd("222223", json!({}), LAN),
+            Err(Refusal::Blocked)
+        );
+    }
+
+    #[test]
+    fn kicked_phone_cannot_send_commands_and_is_not_blocked_for_it() {
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("333333", Role::Deck, HOME).unwrap();
+        let (id, _remote) = hub.subscribe("333333", Role::Remote, LAN).unwrap();
+        assert_eq!(hub.post_cmd("333333", json!({"t":"go"}), LAN), Ok(1));
+        hub.kick(id);
+        drain(&mut deck);
+        for _ in 0..FAILURE_LIMIT * 2 {
+            assert_eq!(
+                hub.post_cmd("333333", json!({"t":"go"}), LAN),
+                Err(Refusal::NotJoined)
+            );
+        }
+        assert!(!hub.is_blocked(LAN), "not joined is not a wrong guess");
+        assert!(drain(&mut deck).is_empty(), "the deck got nothing");
+        // 重新連上就可以再送
+        let (_, _again) = hub.subscribe("333333", Role::Remote, LAN).unwrap();
+        assert_eq!(hub.post_cmd("333333", json!({"t":"go"}), LAN), Ok(1));
+    }
+
+    #[test]
+    fn commands_need_a_joined_phone_but_not_from_this_computer() {
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("444444", Role::Deck, HOME).unwrap();
+        let (_, _remote) = hub.subscribe("444444", Role::Remote, LAN).unwrap();
+        drain(&mut deck);
+        // 沒連線的 IP：被拒絕，而且不管試幾次都不會被封鎖
+        for _ in 0..FAILURE_LIMIT * 2 {
+            assert_eq!(
+                hub.post_cmd("444444", json!({}), OTHER),
+                Err(Refusal::NotJoined)
+            );
+        }
+        assert!(!hub.is_blocked(OTHER));
+        assert!(drain(&mut deck).is_empty());
+        // 只連著別的配對碼也不行
+        let (_, _d2) = hub.subscribe("444445", Role::Deck, HOME).unwrap();
+        let (_, _r2) = hub.subscribe("444445", Role::Remote, OTHER).unwrap();
+        assert_eq!(
+            hub.post_cmd("444444", json!({}), OTHER),
+            Err(Refusal::NotJoined)
+        );
+        // 簡報身分連著的不算手機
+        let (_, _d3) = hub.subscribe("444444", Role::Deck, OTHER).unwrap();
+        assert_eq!(
+            hub.post_cmd("444444", json!({}), OTHER),
+            Err(Refusal::NotJoined)
+        );
+        // 本機永遠可以
+        assert_eq!(hub.post_cmd("444444", json!({}), HOME), Ok(2));
+        // 不存在的碼仍然是猜錯
+        assert_eq!(
+            hub.post_cmd("999999", json!({}), OTHER),
+            Err(Refusal::UnknownCode)
+        );
+    }
+
+    #[test]
+    fn idle_html_sessions_expire_but_powerpoint_ones_do_not() {
+        let hub = Hub::with_idle_ttl(Duration::from_millis(60));
+        let (id, _rx) = hub.subscribe("555551", Role::Deck, LAN).unwrap();
+        let mut state = Map::new();
+        state.insert("page".into(), 2.into());
+        hub.post_state("555551", state);
+        hub.unsubscribe("555551", id);
+        assert!(hub.snapshot().is_empty(), "no connection, not listed");
+
+        // 逾時之前還接得回來，狀態也還在
+        let (rid, mut remote) = hub.subscribe("555551", Role::Remote, OTHER).unwrap();
+        assert_eq!(drain(&mut remote)[0], json!({"t":"state","page":2}));
+        hub.unsubscribe("555551", rid);
+
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            hub.subscribe("555551", Role::Remote, OTHER).unwrap_err(),
+            Refusal::UnknownCode
+        );
+        assert!(hub.lock().sessions.is_empty(), "session was removed");
+
+        // 同一個碼重新建立，不會帶著舊狀態
+        let (_, _deck) = hub.subscribe("555551", Role::Deck, LAN).unwrap();
+        let (_, mut remote) = hub.subscribe("555551", Role::Remote, OTHER).unwrap();
+        assert_eq!(drain(&mut remote), vec![json!({"t":"deck","online":true})]);
+
+        // PowerPoint 的 Session 由 close 移除，不看逾時
+        let (code, id, _rx) = hub.create_local(Kind::PowerPoint);
+        hub.kick(id);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(hub.subscribe(&code, Role::Remote, OTHER).is_ok());
+        hub.close(&code);
+        assert_eq!(
+            hub.subscribe(&code, Role::Remote, OTHER).unwrap_err(),
+            Refusal::UnknownCode
+        );
+    }
+
+    #[test]
+    fn sessions_with_a_connection_never_expire() {
+        let hub = Hub::with_idle_ttl(Duration::from_millis(30));
+        let (_, _deck) = hub.subscribe("555552", Role::Deck, LAN).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hub.snapshot().len(), 1);
+        assert!(hub.subscribe("555552", Role::Remote, OTHER).is_ok());
+    }
+
+    #[test]
+    fn old_failures_are_forgotten() {
+        let hub = Hub::new();
+        let _ = hub.subscribe("999999", Role::Remote, LAN);
+        let Some(old) = Instant::now().checked_sub(FAILURE_WINDOW + Duration::from_secs(1)) else {
+            return; // 電腦剛開機不到 10 分鐘，Instant 退不回去
+        };
+        hub.lock().failures.insert(OTHER, vec![old, old]);
+        let _ = hub.snapshot();
+        let inner = hub.lock();
+        assert!(!inner.failures.contains_key(&OTHER), "expired record swept");
+        assert!(inner.failures.contains_key(&LAN), "recent record kept");
+    }
+
+    #[test]
+    fn deck_sessions_per_ip_and_total_are_capped() {
+        let hub = Hub::new();
+        let mut keep = Vec::new();
+        for i in 0..MAX_SESSIONS_PER_IP {
+            keep.push(
+                hub.subscribe(&format!("60000{i}"), Role::Deck, LAN)
+                    .unwrap(),
+            );
+        }
+        for _ in 0..FAILURE_LIMIT * 2 {
+            assert_eq!(
+                hub.subscribe("600100", Role::Deck, LAN).unwrap_err(),
+                Refusal::TooMany
+            );
+        }
+        assert!(!hub.is_blocked(LAN), "too many is not a wrong guess");
+        // 已經存在的配對碼還是可以連（手機、簡報重新整理）
+        assert!(hub.subscribe("600000", Role::Deck, LAN).is_ok());
+        assert!(hub.subscribe("600000", Role::Remote, OTHER).is_ok());
+        // 別的 IP 不受影響；本機不受每 IP 上限限制
+        assert!(hub.subscribe("600101", Role::Deck, OTHER).is_ok());
+        for i in 0..10 {
+            assert!(
+                hub.subscribe(&format!("61000{i}"), Role::Deck, HOME)
+                    .is_ok()
+            );
+        }
+        drop(keep);
+
+        // 總數上限
+        let hub = Hub::new();
+        for i in 0..MAX_SESSIONS {
+            assert!(
+                hub.subscribe(&format!("{}", 700_000 + i), Role::Deck, HOME)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            hub.subscribe("799999", Role::Deck, HOME).unwrap_err(),
+            Refusal::TooMany
+        );
+        assert!(hub.subscribe("700000", Role::Remote, LAN).is_ok());
+    }
+
+    #[test]
+    fn expired_sessions_free_their_slots() {
+        let hub = Hub::with_idle_ttl(Duration::from_millis(30));
+        for i in 0..MAX_SESSIONS_PER_IP {
+            let (id, _) = hub
+                .subscribe(&format!("80000{i}"), Role::Deck, LAN)
+                .unwrap();
+            hub.unsubscribe(&format!("80000{i}"), id);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(hub.subscribe("800100", Role::Deck, LAN).is_ok());
+    }
+
+    #[test]
+    fn post_state_does_not_create_sessions() {
+        let hub = Hub::new();
+        let mut state = Map::new();
+        state.insert("page".into(), 1.into());
+        hub.post_state("424242", state.clone());
+        assert!(!hub.post_state_from("424242", state.clone(), HOME));
+        assert!(!hub.post_state_from("424242", state, LAN));
+        assert!(hub.lock().sessions.is_empty());
+        assert_eq!(
+            hub.subscribe("424242", Role::Remote, LAN).unwrap_err(),
+            Refusal::UnknownCode
+        );
     }
 
     #[test]

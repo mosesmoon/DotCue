@@ -97,12 +97,19 @@ function join(){document.body.classList.remove('join');history.replaceState(null
   es.onopen=()=>{opened=true;status()};
   es.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(_){return}
     if(m.t==='state'){const moved=m.deck!==S.deck||m.thumbs!==S.thumbs;S=m;render(moved)}
-    else if(m.t==='deck'){deckOnline=m.online;status()}};
-  es.onerror=()=>{if(es.readyState===2){es.close();
-      if(!opened){leave('找不到這個配對碼，請確認電腦上顯示的號碼。');return}
-      setTimeout(join,2000)}
+    else if(m.t==='deck'){deckOnline=m.online;status()}
+    else if(m.t==='kicked')leave(m.blocked?BLOCKED:'主持人已中斷這支手機的連線')};
+  es.onerror=()=>{const cur=es;if(cur.readyState===2){cur.close();
+      /* EventSource 看不到 HTTP 狀態碼：用一次 fetch 探測是不是被封鎖了（被封鎖的 IP 所有請求都是 403） */
+      fetch('/api/info',{cache:'no-store'}).then(r=>r.status,()=>0).then(st=>{if(es!==cur)return;
+        if(st===403)leave(BLOCKED);
+        else if(!opened)leave('找不到這個配對碼，請確認電腦上顯示的號碼。');
+        else setTimeout(()=>{if(es===cur)join()},2000)})}
     status()}}
-function leave(why){es&&es.close();es=null;code='';history.replaceState(null,'','#');document.body.classList.add('join');$('#err').textContent=why||''}
+/* 被踢掉、被封鎖、找不到配對碼：回到輸入畫面，不再自動重連；要重新輸入或重新掃描才會再連 */
+const BLOCKED='這台裝置已被封鎖，請洽主持人。';
+function leave(why){es&&es.close();es=null;code='';S={};deckOnline=false;queue.length=0;
+  history.replaceState(null,'','#');document.body.classList.add('join');$('#code').value='';$('#err').textContent=why||''}
 function status(){const live=es&&es.readyState===1;$('#led').className='led'+(live&&deckOnline?' ok':live?' wait':'');
   $('#name').textContent=!live?'連線中斷，重新連線中…':!deckOnline?'等待電腦上的簡報…':(S.title||'簡報')}
 

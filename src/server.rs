@@ -11,6 +11,10 @@
 //! DotCue 新增的：
 //! - `GET  /d/<id>/<檔名>`                加入清單的簡報（只有這些檔案讀得到）
 //! - `GET  /ppt/<碼>/<頁>.png`            PowerPoint 投影片縮圖
+//!
+//! 手機被踢掉或封鎖時，會先在 SSE 收到 `{"t":"kicked"}`（封鎖的多帶 `"blocked":true`），串流才結束。
+//! 送指令必須先以手機身分連著那個配對碼（本機除外），否則 403。
+//! Session 太多時，簡報端建立新配對碼會得到 429。
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -272,8 +276,11 @@ async fn events(
     };
     let (id, rx) = match app.hub.subscribe(&code, role, addr.ip()) {
         Ok(ok) => ok,
-        Err(Refusal::Blocked) => return StatusCode::FORBIDDEN.into_response(),
+        Err(Refusal::Blocked | Refusal::NotJoined) => {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         Err(Refusal::UnknownCode) => return StatusCode::NOT_FOUND.into_response(),
+        Err(Refusal::TooMany) => return StatusCode::TOO_MANY_REQUESTS.into_response(),
     };
     let leave = Leave {
         hub: app.hub.clone(),
@@ -342,8 +349,9 @@ async fn cmd(
     };
     match app.hub.post_cmd(&code, Value::Object(data), addr.ip()) {
         Ok(decks) => axum::Json(json!({"ok": true, "decks": decks})).into_response(),
-        Err(Refusal::Blocked) => StatusCode::FORBIDDEN.into_response(),
+        Err(Refusal::Blocked | Refusal::NotJoined) => StatusCode::FORBIDDEN.into_response(),
         Err(Refusal::UnknownCode) => StatusCode::NOT_FOUND.into_response(),
+        Err(Refusal::TooMany) => StatusCode::TOO_MANY_REQUESTS.into_response(),
     }
 }
 
