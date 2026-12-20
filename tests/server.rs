@@ -27,7 +27,18 @@ fn fixture() -> Fixture {
     fixture_with(Hub::new())
 }
 
+/// 測試一律把自簽憑證放到暫存資料夾，不碰使用者真正的設定資料夾。
+fn isolate_tls_dir() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("dotcue-it-tls-{}", std::process::id()));
+        // SAFETY: 在啟動任何伺服器之前，由 Once 保證只執行一次。
+        unsafe { std::env::set_var("DOTCUE_TLS_DIR", &dir) };
+    });
+}
+
 fn fixture_with(hub: Arc<Hub>) -> Fixture {
+    isolate_tls_dir();
     let library = Arc::new(Library::default());
     let running =
         server::start(hub.clone(), library.clone(), &Config { port: 0, lan: true }).unwrap();

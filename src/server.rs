@@ -18,7 +18,7 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -38,6 +38,8 @@ use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use crate::hub::{Hub, Refusal, Role, is_code};
 use crate::net::{Library, content_type, lan_ips};
 use crate::qr;
+use crate::tls::{self, Identity};
+use crate::{overlay, pointer};
 
 pub const DEFAULT_PORT: u16 = 8765;
 const REMOTE_HTML: &str = include_str!("remote.html");
@@ -63,6 +65,7 @@ struct App {
     hub: Arc<Hub>,
     library: Arc<Library>,
     port: u16,
+    https: Option<u16>,
     lan: bool,
 }
 
@@ -70,6 +73,9 @@ struct App {
 pub struct Running {
     pub port: u16,
     pub lan: bool,
+    /// HTTPS 埠（自簽憑證；手機讀陀螺儀需要）。只開本機或 HTTPS 起不來時為 `None`。
+    pub https_port: Option<u16>,
+    https_handle: Option<axum_server::Handle<SocketAddr>>,
     runtime: Option<tokio::runtime::Runtime>,
     hub: Arc<Hub>,
 }
@@ -91,11 +97,28 @@ impl Running {
             .collect()
     }
 
+    /// 手機要開的 HTTPS 網址（每個區域網路 IP 一個）；沒有 HTTPS 時為空。
+    pub fn lan_https_urls(&self, path: &str) -> Vec<String> {
+        let Some(port) = self.https_port else {
+            return Vec::new();
+        };
+        if !self.lan {
+            return Vec::new();
+        }
+        lan_ips()
+            .into_iter()
+            .map(|ip| format!("https://{ip}:{port}{path}"))
+            .collect()
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
+        if let Some(h) = self.https_handle.take() {
+            h.shutdown();
+        }
         if let Some(rt) = self.runtime.take() {
             self.hub.clear();
             rt.shutdown_background();
@@ -140,13 +163,39 @@ pub fn start(hub: Arc<Hub>, library: Arc<Library>, config: &Config) -> std::io::
         .thread_name("dotcue-server")
         .enable_all()
         .build()?;
+    let https = if config.lan {
+        match runtime.block_on(prepare_https(port)) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("無法開啟 HTTPS 埠（HTTP 照常運作）：{e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let https_port = https.as_ref().map(|h| h.port);
     let app = App {
         hub: hub.clone(),
         library,
         port,
+        https: https_port,
         lan: config.lan,
     };
     let router = router(app);
+    let https_handle = https.map(|h| {
+        let handle = axum_server::Handle::new();
+        let server = h.server.handle(handle.clone());
+        let service = router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        runtime.spawn(async move {
+            if let Err(e) = server.serve(service).await {
+                eprintln!("HTTPS 伺服器錯誤：{e}");
+            }
+        });
+        handle
+    });
     let listener = {
         let _guard = runtime.enter();
         tokio::net::TcpListener::from_std(listener)?
@@ -160,9 +209,63 @@ pub fn start(hub: Arc<Hub>, library: Arc<Library>, config: &Config) -> std::io::
     Ok(Running {
         port,
         lan: config.lan,
+        https_port,
+        https_handle,
         runtime: Some(runtime),
         hub,
     })
+}
+
+struct HttpsReady {
+    port: u16,
+    server: axum_server::Server<SocketAddr, axum_server::tls_rustls::RustlsAcceptor>,
+}
+
+/// 行程內快取的憑證：鍵是區網 IP 清單，只有 IP 清單改變才重新載入。
+static IDENTITY: Mutex<Option<(Vec<IpAddr>, Identity)>> = Mutex::new(None);
+
+fn cached_identity() -> std::io::Result<Identity> {
+    let ips: Vec<IpAddr> = lan_ips().into_iter().map(IpAddr::V4).collect();
+    let mut slot = IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, id)) = slot.as_ref()
+        && *k == ips
+    {
+        return Ok(id.clone());
+    }
+    let id = tls::load_or_create(&tls::default_dir(), &ips)?;
+    *slot = Some((ips, id.clone()));
+    Ok(id)
+}
+
+/// 在「HTTP 埠＋1」起找可用的埠（最多 20 個）並備好 TLS 設定。
+async fn prepare_https(http_port: u16) -> std::io::Result<HttpsReady> {
+    let identity = cached_identity()?;
+    let tls_config = tls::rustls_config(&identity).await?;
+    let mut last_err = None;
+    for port in http_port.saturating_add(1)..http_port.saturating_add(21) {
+        // Windows 允許萬用位址與 127.0.0.1 綁同一個埠，所以綁定成功不代表沒人在用：
+        // 先連一次本機，連得上就是別的伺服器（例如只開本機的）占著，跳過。
+        // 不能用「先綁 127.0.0.1 試試」：那會短暫攔下別人的連線。
+        if std::net::TcpStream::connect_timeout(
+            &SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+        {
+            last_err = Some(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+            continue;
+        }
+        match TcpListener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port)) {
+            Ok(l) => {
+                l.set_nonblocking(true)?;
+                let port = l.local_addr()?.port();
+                let server = axum_server::from_tcp_rustls(l, tls_config)?;
+                return Ok(HttpsReady { port, server });
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("沒有可用的 HTTPS 埠號")))
 }
 
 fn router(app: App) -> Router {
@@ -295,7 +398,12 @@ async fn info(State(app): State<App>) -> axum::Json<Value> {
     } else {
         Vec::new()
     };
-    axum::Json(json!({"ips": ips, "port": app.port}))
+    axum::Json(json!({
+        "ips": ips,
+        "port": app.port,
+        "https": app.https,
+        "overlay": overlay::available() && pointer::html_overlay().is_some(),
+    }))
 }
 
 #[derive(Deserialize)]
