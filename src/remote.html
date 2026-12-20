@@ -35,6 +35,16 @@ section.on{display:flex}
 .nav button{height:64px;border-radius:14px;background:var(--card);font-size:18px;font-weight:600}
 .nav .fwd{background:var(--go);color:var(--go-fg)}
 .nav button:active,.row button:active{transform:scale(.97)}
+.row.r5{gap:6px}.row.r5 button{min-width:0;padding:0 2px;font-size:13px;white-space:nowrap;overflow:hidden}.row.r5 #dark{flex:1.5}
+#blindpad{position:fixed;inset:0;z-index:50;display:flex;flex-direction:column;background:#050506;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);-webkit-user-select:none;user-select:none}
+.bbar{flex:none;height:56px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 12px}
+#bnum{font:600 24px/1 ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+#bclock{font:500 16px/1 ui-monospace,Menlo,Consolas,monospace;color:var(--mute)}
+#bexit{height:40px;padding:0 16px;border-radius:10px;background:var(--card);font-size:15px;font-weight:500}
+.bpads{flex:1;min-height:0;display:flex}
+.bpad{flex:1;display:grid;place-items:center;color:#5C5D66;font-size:28px;font-weight:600;touch-action:none;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;transition:background .12s}
+#bprev{border-right:2px solid #3A3B43}
+.bpad.hit{background:#1F2026}
 .hint{color:var(--mute);font-size:15px;text-align:center}
 .inks{display:flex;justify-content:center;gap:14px}
 .inks button{width:38px;height:38px;border-radius:50%;border:2px solid rgba(255,255,255,.25)}
@@ -72,7 +82,7 @@ section[data-tab=laser]{overflow-y:auto}section[data-tab=laser]>*{flex:none}
     <nav class="tabs" id="tabs"><button data-tab="page" class="on">翻頁</button><button data-tab="laser">雷射筆</button><button data-tab="pen">畫筆</button><button data-tab="list">總覽</button></nav>
     <main>
       <section data-tab="page" class="on"><div class="notes" id="notes"></div>
-        <div class="row"><button id="dark">黑屏</button><button id="smaller" aria-label="講稿字變小">A−</button><button id="bigger" aria-label="講稿字變大">A+</button><button id="peek" class="on">預覽</button></div></section>
+        <div class="row r5"><button id="dark">黑屏</button><button id="smaller" aria-label="講稿字變小">A−</button><button id="bigger" aria-label="講稿字變大">A+</button><button id="peek" class="on">預覽</button><button id="blind">盲按</button></div></section>
       <section data-tab="laser">
         <div class="styles" id="styles" hidden><button data-s="r"><i style="background:#FF1010"></i>紅</button><button data-s="g"><i style="background:#39FF14"></i>綠</button><button data-s="b"><i style="background:#1040FF"></i>藍</button><button data-s="spot"><i class="ring"></i>聚光</button></div>
         <div class="aimrow"><button class="aim" id="aim" type="button">按住指向</button><button class="re" id="recenter" type="button">回到中央</button></div>
@@ -87,6 +97,8 @@ section[data-tab=laser]{overflow-y:auto}section[data-tab=laser]>*{flex:none}
     </main>
   </div>
 </div>
+<div id="blindpad" hidden><div class="bbar"><span id="bnum">-- / --</span><span id="bclock">00:00</span><button id="bexit" type="button">離開</button></div>
+  <div class="bpads"><div class="bpad" id="bprev" role="button">‹ 上一頁</div><div class="bpad" id="bnext" role="button">下一頁 ›</div></div></div>
 <div id="join"><h1>DotCue 遙控器</h1><p>在電腦上的簡報按 M（PowerPoint 請看 DotCue 視窗），用手機相機掃描 QR Code；也可以輸入畫面上的 6 位數配對碼。</p>
   <input id="code" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000"><p class="err" id="err"></p><button id="connect">連線</button></div>
 <script>
@@ -127,7 +139,7 @@ function join(){document.body.classList.remove('join');history.replaceState(null
     status()}}
 /* 被踢掉、被封鎖、找不到配對碼：回到輸入畫面，不再自動重連；要重新輸入或重新掃描才會再連 */
 const BLOCKED='這台裝置已被封鎖，請洽主持人。';
-function leave(why){es&&es.close();es=null;code='';S={};deckOnline=false;queue.length=0;gy.hold=false;dot=null;aimUI();
+function leave(why){es&&es.close();es=null;code='';S={};deckOnline=false;queue.length=0;gy.hold=false;dot=null;aimUI();blind(false);
   history.replaceState(null,'','#');document.body.classList.add('join');$('#code').value='';$('#err').textContent=why||''}
 function status(){const live=es&&es.readyState===1;$('#led').className='led'+(live&&deckOnline?' ok':live?' wait':'');
   $('#name').textContent=!live?'連線中斷，重新連線中…':!deckOnline?'等待電腦上的簡報…':(S.title||'簡報')}
@@ -156,7 +168,7 @@ function paint(){frame=0;const W=cv.width,H=cv.height;g.clearRect(0,0,W,H);g.lin
       g.fillStyle=r;g.arc(x,y,18,0,7);g.fill()}}}
 const repaint=()=>{if(!frame)frame=requestAnimationFrame(paint)};
 
-function render(moved){status();$('#inks').style.display=S.kind==='ppt'?'none':'';const n=S.n||0;$('#num').textContent=two(S.page||0)+' / '+two(n);
+function render(moved){status();$('#inks').style.display=S.kind==='ppt'?'none':'';const n=S.n||0;$('#num').textContent=$('#bnum').textContent=two(S.page||0)+' / '+two(n);
   if(S.aspect>0)document.documentElement.style.setProperty('--ar',String(S.aspect));
   const note=(S.notes||[])[(S.page||1)-1];$('#notes').textContent=note||'（這頁沒有備註）';$('#notes').classList.toggle('none',!note);
   $('#dark').classList.toggle('on',!!S.blank);$('#dark').textContent=S.blank?'恢復畫面':'黑屏';
@@ -262,7 +274,20 @@ let size=+(keep('nfs')||18);const font=()=>document.documentElement.style.setPro
 $('#bigger').onclick=()=>{size=Math.min(34,size+2);keep('nfs',size);font()};$('#smaller').onclick=()=>{size=Math.max(14,size-2);keep('nfs',size);font()};
 $('#peek').classList.toggle('on',preview);$('#peek').onclick=()=>{preview=!preview;keep('peek',preview?'on':'off');$('#peek').classList.toggle('on',preview);view(true)};
 $('#clock').onclick=()=>{start=Date.now()};
-setInterval(()=>{const s=Math.floor((Date.now()-start)/1000);$('#clock').textContent=two(Math.floor(s/60))+':'+two(s%60)},500);
+setInterval(()=>{const s=Math.floor((Date.now()-start)/1000);$('#clock').textContent=$('#bclock').textContent=two(Math.floor(s/60))+':'+two(s%60)},500);
+
+/* 盲按模式：全螢幕左右兩個大按鈕，pointerdown 即翻頁，300ms 節流；不寫入 localStorage */
+let bl=false,blAt=0,wl=null;
+function wake(){try{navigator.wakeLock&&navigator.wakeLock.request('screen').then(l=>{if(!bl){l.release().catch(()=>{});return}wl=l},()=>{})}catch(_){}}
+function blind(on){bl=on;$('#blindpad').hidden=!on;blAt=0;
+  if(on){stopAim();$('#bnum').textContent=$('#num').textContent;$('#bclock').textContent=$('#clock').textContent;wake()}
+  else if(wl){wl.release().catch(()=>{});wl=null}}
+[['#bnext','ArrowRight',40],['#bprev','ArrowLeft',[30,60,30]]].forEach(([q,k,v])=>{const el=$(q);
+  el.addEventListener('pointerdown',e=>{e.preventDefault();if(!e.isPrimary||!bl)return;const n=Date.now();if(n-blAt<300)return;blAt=n;
+    send({t:'key',k});navigator.vibrate&&navigator.vibrate(v);el.classList.add('hit');setTimeout(()=>el.classList.remove('hit'),120)});
+  el.addEventListener('contextmenu',e=>e.preventDefault())});
+$('#blind').onclick=()=>{tap();blind(true)};$('#bexit').addEventListener('click',()=>blind(false));
+document.addEventListener('visibilitychange',()=>{if(bl&&document.visibilityState==='visible')wake()});
 addEventListener('resize',fit);fit();
 const go=()=>{const v=$('#code').value.replace(/\D/g,'');if(v.length===6){code=v;join()}else $('#err').textContent='請輸入 6 位數配對碼'};
 $('#connect').onclick=go;$('#code').addEventListener('keydown',e=>{if(e.key==='Enter')go()});
