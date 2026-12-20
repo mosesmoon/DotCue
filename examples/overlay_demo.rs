@@ -315,7 +315,7 @@ mod win {
         let off = (core_r * 0.6).round() as i32;
         for (name, style, dom, limits) in [
             ("紅", Style::Red, 0, [255, 70, 70]),
-            ("綠", Style::Green, 1, [40, 255, 70]),
+            ("綠", Style::Green, 1, [70, 255, 70]),
             ("藍", Style::Blue, 2, [70, 110, 255]),
         ] {
             overlay::show(area, style, 0.5, 0.5);

@@ -86,7 +86,7 @@ pub fn dot_diameter(area_h: i32) -> i32 {
 pub fn dot_color(style: Style) -> [u8; 3] {
     match style {
         Style::Red | Style::Spotlight => [0xFF, 0x10, 0x10],
-        Style::Green => [0x00, 0xFF, 0x2A],
+        Style::Green => [0x39, 0xFF, 0x14], // 「Laser Green」#39FF14：532 nm 綠光在螢幕上的近似色，略帶黃
         Style::Blue => [0x10, 0x40, 0xFF],
     }
 }
@@ -338,7 +338,7 @@ mod tests {
         for style in [Style::Red, Style::Green, Style::Blue] {
             // 另外兩個分量的上限（R、G、B 順序）。
             let limits = match style {
-                Style::Green => [40, 255, 70],
+                Style::Green => [70, 255, 70],
                 Style::Blue => [70, 110, 255],
                 _ => [255, 70, 70],
             };
