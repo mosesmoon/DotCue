@@ -11,6 +11,8 @@ DotCue：用手機遙控 HTML 簡報和 PowerPoint 放映
   dotcue --serve [選項] <HTML 簡報…>  不開視窗，提供 HTML 簡報給手機遙控
   dotcue --powerpoint [選項] <檔案>    不開視窗，放映並遙控 PowerPoint（Windows）
   dotcue --attach [選項]              不開視窗，接手 PowerPoint 目前的放映（Windows）
+  dotcue --ppt-check [檔案]           診斷 PowerPoint 遙控（Windows）：逐項試過並印出結果
+                                      有檔案就開啟並放映，沒有就接手目前的放映
   dotcue --help                       顯示這段說明
 
 選項：
@@ -66,6 +68,7 @@ pub enum Command {
     Gui(Vec<PathBuf>),
     Serve(Vec<PathBuf>, Options),
     PowerPoint(Option<PathBuf>, Options),
+    PptCheck(Option<PathBuf>),
     Help,
 }
 
@@ -76,6 +79,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         Serve,
         Ppt,
         Attach,
+        Check,
     }
     let mut mode = Mode::Gui;
     let mut options = Options::default();
@@ -92,6 +96,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             "--serve" => mode = Mode::Serve,
             "--powerpoint" | "--ppt" => mode = Mode::Ppt,
             "--attach" => mode = Mode::Attach,
+            "--ppt-check" => mode = Mode::Check,
             "--local" => options.local = true,
             "--folder" => options.folder = true,
             "--no-browser" => options.browser = false,
@@ -120,6 +125,11 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         Mode::Ppt => match files.as_slice() {
             [one] => Ok(Command::PowerPoint(Some(one.clone()), options)),
             _ => Err("--powerpoint 後面要接一個 PowerPoint 檔案".into()),
+        },
+        Mode::Check => match files.as_slice() {
+            [] => Ok(Command::PptCheck(None)),
+            [one] => Ok(Command::PptCheck(Some(one.clone()))),
+            _ => Err("--ppt-check 後面最多接一個 PowerPoint 檔案".into()),
         },
         Mode::Attach if files.is_empty() => Ok(Command::PowerPoint(None, options)),
         Mode::Attach => Err("--attach 不需要檔案".into()),
@@ -185,6 +195,25 @@ mod tests {
         assert!(parse(&args(&["--attach", "q.pptx"])).is_err());
         assert!(parse(&args(&["--powerpoint"])).is_err());
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn ppt_check_modes() {
+        assert_eq!(parse(&args(&["--ppt-check"])), Ok(Command::PptCheck(None)));
+        assert_eq!(
+            parse(&args(&["--ppt-check", "q.pptx"])),
+            Ok(Command::PptCheck(Some("q.pptx".into())))
+        );
+        assert!(parse(&args(&["--ppt-check", "a.pptx", "b.pptx"])).is_err());
+        // 與其他模式互斥：以最後一個模式旗標為準，不會同時啟動
+        assert!(matches!(
+            parse(&args(&["--ppt-check", "--attach"])),
+            Ok(Command::PowerPoint(None, _))
+        ));
+        assert!(matches!(
+            parse(&args(&["--attach", "--ppt-check"])),
+            Ok(Command::PptCheck(None))
+        ));
     }
 
     #[test]

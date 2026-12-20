@@ -4,6 +4,8 @@
 //! 真正和 PowerPoint 溝通的部分（Windows 的 COM 自動化）在 `com.rs`，透過 [`ShowApi`]
 //! 抽象出來；翻譯指令的邏輯（[`Bridge`]）因此可以在任何平台上用假的 PowerPoint 測試。
 
+pub mod check;
+
 #[cfg(windows)]
 mod com;
 
@@ -338,6 +340,23 @@ pub fn spawn(hub: Arc<Hub>, source: Source) -> Controller {
     }
 }
 
+/// 在目前的執行緒上連線並跑一遍診斷（COM 物件只能在建立它的執行緒使用）。
+/// 連不上 PowerPoint 時回傳 `Err`。
+pub fn check(source: Source, out: &mut dyn std::io::Write) -> Result<check::Report, String> {
+    #[cfg(windows)]
+    {
+        let mut api = com::Show::connect(&source)?;
+        let dir = std::env::temp_dir().join(format!("dotcue-check-{}", std::process::id()));
+        let report = check::run(&mut api, out, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(report)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, out);
+        Err("PowerPoint 遙控只支援 Windows".to_owned())
+    }
+}
 #[cfg(not(windows))]
 enum NoShow {}
 

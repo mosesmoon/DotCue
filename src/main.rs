@@ -30,6 +30,7 @@ fn main() -> ExitCode {
         }
         Ok(Command::Serve(files, options)) => serve(files, &options),
         Ok(Command::PowerPoint(file, options)) => powerpoint(file, &options),
+        Ok(Command::PptCheck(file)) => ppt_check(file),
         Err(e) => fail(&format!("{e}\n\n{}", cli::USAGE)),
     }
 }
@@ -143,6 +144,22 @@ fn powerpoint(file: Option<PathBuf>, options: &cli::Options) -> ExitCode {
             Phase::Failed(e) => return fail(&e),
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn ppt_check(file: Option<PathBuf>) -> ExitCode {
+    let source = match file {
+        Some(f) => Source::Open(std::path::absolute(&f).unwrap_or(f)),
+        None => Source::Attach,
+    };
+    let mut out = std::io::stdout();
+    match ppt::check(source, &mut out) {
+        Ok(report) if report.ok() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(1),
+        Err(e) => {
+            eprintln!("連不上 PowerPoint：{e}");
+            ExitCode::from(2)
+        }
     }
 }
 
