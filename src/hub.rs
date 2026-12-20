@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::pointer;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -430,6 +431,29 @@ impl Hub {
                         .iter()
                         .any(|c| c.role == Role::Remote && c.ip == ip);
                 if joined {
+                    // HTML 簡報且所有簡報端都在本機：雷射指令可能由覆蓋層處理。
+                    // 先放掉內部鎖再呼叫，避免拖慢其他請求。
+                    let decks = session.count(Role::Deck);
+                    let overlay_candidate = session.kind == Kind::Html
+                        && decks > 0
+                        && session
+                            .clients
+                            .iter()
+                            .filter(|c| c.role == Role::Deck)
+                            .all(|c| exempt(c.ip))
+                        && cmd["t"] == "laser"
+                        && pointer::html_overlay().is_some();
+                    if overlay_candidate {
+                        drop(inner);
+                        if pointer::route_html(&cmd) {
+                            return Ok(decks);
+                        }
+                        let inner = self.lock();
+                        return Ok(inner
+                            .sessions
+                            .get(code)
+                            .map_or(0, |s| s.send(Role::Deck, &cmd)));
+                    }
                     Ok(session.send(Role::Deck, &cmd))
                 } else {
                     Err(Refusal::NotJoined)
@@ -1008,5 +1032,85 @@ mod tests {
         let (_, _remote) = hub.subscribe(&a, Role::Remote, LAN).unwrap();
         hub.close(&a);
         assert_eq!(hub.snapshot().len(), 1);
+    }
+
+    const LASER: fn() -> Value = || json!({"t":"laser","x":0.5,"y":0.25,"s":"g"});
+
+    #[test]
+    fn laser_is_forwarded_when_overlay_is_off() {
+        let g = crate::pointer::test_guard(true, crate::pointer::test_monitors());
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("123456", Role::Deck, HOME).unwrap();
+        let (_, _remote) = hub.subscribe("123456", Role::Remote, LAN).unwrap();
+        drain(&mut deck);
+        assert_eq!(hub.post_cmd("123456", LASER(), LAN), Ok(1));
+        assert_eq!(drain(&mut deck), vec![LASER()]);
+        assert!(g.shown().is_empty());
+    }
+
+    #[test]
+    fn laser_goes_to_overlay_when_deck_is_local() {
+        let g = crate::pointer::test_guard(true, crate::pointer::test_monitors());
+        crate::pointer::set_html_overlay(Some(0));
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("123456", Role::Deck, HOME).unwrap();
+        let (_, _remote) = hub.subscribe("123456", Role::Remote, LAN).unwrap();
+        drain(&mut deck);
+        assert_eq!(hub.post_cmd("123456", LASER(), LAN), Ok(1));
+        assert!(drain(&mut deck).is_empty(), "laser must not reach the deck");
+        assert_eq!(g.shown().len(), 1);
+        // 其他指令照轉。
+        for cmd in [
+            json!({"t":"key","k":"ArrowRight"}),
+            json!({"t":"pen","x":0.1,"y":0.2}),
+            json!({"t":"go","n":3}),
+        ] {
+            assert_eq!(hub.post_cmd("123456", cmd.clone(), LAN), Ok(1));
+            assert_eq!(drain(&mut deck), vec![cmd]);
+        }
+        assert!(g.shown().is_empty());
+    }
+
+    #[test]
+    fn laser_is_forwarded_when_a_deck_is_not_local() {
+        let g = crate::pointer::test_guard(true, crate::pointer::test_monitors());
+        crate::pointer::set_html_overlay(Some(0));
+        let hub = Hub::new();
+        let other = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 30));
+        let (_, mut local) = hub.subscribe("123456", Role::Deck, HOME).unwrap();
+        let (_, mut far) = hub.subscribe("123456", Role::Deck, other).unwrap();
+        let (_, _remote) = hub.subscribe("123456", Role::Remote, LAN).unwrap();
+        drain(&mut local);
+        drain(&mut far);
+        assert_eq!(hub.post_cmd("123456", LASER(), LAN), Ok(2));
+        assert_eq!(drain(&mut local), vec![LASER()]);
+        assert_eq!(drain(&mut far), vec![LASER()]);
+        assert!(g.shown().is_empty());
+    }
+
+    #[test]
+    fn powerpoint_sessions_ignore_the_overlay_setting() {
+        let g = crate::pointer::test_guard(true, crate::pointer::test_monitors());
+        crate::pointer::set_html_overlay(Some(0));
+        let hub = Hub::new();
+        let (code, _, mut rx) = hub.create_local(Kind::PowerPoint);
+        let (_, _remote) = hub.subscribe(&code, Role::Remote, LAN).unwrap();
+        drain(&mut rx);
+        assert_eq!(hub.post_cmd(&code, LASER(), LAN), Ok(1));
+        assert_eq!(drain(&mut rx), vec![LASER()]);
+        assert!(g.shown().is_empty());
+    }
+
+    #[test]
+    fn laser_falls_back_to_deck_when_overlay_unavailable() {
+        let g = crate::pointer::test_guard(false, crate::pointer::test_monitors());
+        crate::pointer::set_html_overlay(Some(0));
+        let hub = Hub::new();
+        let (_, mut deck) = hub.subscribe("123456", Role::Deck, HOME).unwrap();
+        let (_, _remote) = hub.subscribe("123456", Role::Remote, LAN).unwrap();
+        drain(&mut deck);
+        assert_eq!(hub.post_cmd("123456", LASER(), LAN), Ok(1));
+        assert_eq!(drain(&mut deck), vec![LASER()]);
+        assert!(g.shown().is_empty());
     }
 }
