@@ -2,32 +2,99 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-/// 這台電腦的區域網路 IPv4 位址，私人網段（家裡、公司的 Wi‑Fi）排前面。
+/// 這台電腦的區域網路 IPv4 位址，「手機最可能連得到的」排最前面。
+///
+/// 排序規則：
+/// 1. 預設路由的來源位址（真正連著路由器的那張網卡）。
+/// 2. 一般介面的私人位址（192.168.x.x、10.x.x.x 等）。
+/// 3. 一般介面的非私人位址。
+/// 4. 疑似虛擬介面（WSL、Hyper-V、Docker、VPN 等）的位址。
+///
+/// 原因：WSL 之類的虛擬網卡也是私人位址，但手機連不到；若單看「是不是私人位址」，
+/// QR Code 可能指向它。虛擬介面的位址仍保留在清單最後，因為名稱判斷可能誤判，
+/// 憑證的 SAN 與 `/api/info` 也需要完整清單。loopback、link-local 與重複的位址會去掉。
+///
+/// 不再另外呼叫 `local_ip_address::local_ip()`：它的結果就是預設路由的來源位址，
+/// 與第 1 項重複。
 pub fn lan_ips() -> Vec<Ipv4Addr> {
-    let mut ips = Vec::new();
-    if let Ok(IpAddr::V4(ip)) = local_ip_address::local_ip() {
-        ips.push(ip);
-    }
-    if let Ok(list) = local_ip_address::list_afinet_netifas() {
-        ips.extend(list.into_iter().filter_map(|(_, ip)| match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        }));
-    }
-    let mut seen = Vec::new();
-    for ip in ips {
-        if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !seen.contains(&ip) {
-            seen.push(ip);
-        }
-    }
-    seen.sort_by_key(|ip| !ip.is_private());
-    seen
+    let ifaces: Vec<(String, Ipv4Addr)> = local_ip_address::list_afinet_netifas()
+        .map(|list| {
+            list.into_iter()
+                .filter_map(|(name, ip)| match ip {
+                    IpAddr::V4(v4) => Some((name, v4)),
+                    IpAddr::V6(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    order_lan_ips(default_route_ip(), &ifaces)
 }
 
+/// 系統依路由表選出的對外來源位址。UDP `connect` 只設定目的地，不會送出任何封包；
+/// 沒有預設路由（離線）時回傳 `None`。
+fn default_route_ip() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    // 192.0.2.1 是文件用的 TEST-NET-1 位址，只用來讓系統挑選來源位址。
+    socket.connect("192.0.2.1:9").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn usable_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()
+}
+
+/// 介面名稱是否像虛擬網卡（不分大小寫）。
+fn is_virtual_iface(name: &str) -> bool {
+    let n = name.to_lowercase();
+    const CONTAINS: &[&str] = &[
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "vmnet",
+        "docker",
+        "virbr",
+        "loopback",
+        "tailscale",
+        "zerotier",
+        "bluetooth",
+    ];
+    const PREFIXES: &[&str] = &["br-", "veth", "utun", "tun", "tap"];
+    CONTAINS.iter().any(|s| n.contains(s)) || PREFIXES.iter().any(|s| n.starts_with(s))
+}
+
+/// 排序邏輯（純函式，方便測試）：`default_route` 是預設路由的來源位址，
+/// `ifaces` 是「介面名稱, IPv4」清單。
+fn order_lan_ips(default_route: Option<Ipv4Addr>, ifaces: &[(String, Ipv4Addr)]) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    let mut push = |ip: Ipv4Addr| {
+        if usable_ip(ip) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
+    if let Some(ip) = default_route {
+        push(ip);
+    }
+    let normal = || ifaces.iter().filter(|(n, _)| !is_virtual_iface(n));
+    for (_, ip) in normal().filter(|(_, ip)| ip.is_private()) {
+        push(*ip);
+    }
+    for (_, ip) in normal().filter(|(_, ip)| !ip.is_private()) {
+        push(*ip);
+    }
+    for (_, ip) in ifaces.iter().filter(|(n, _)| is_virtual_iface(n)) {
+        push(*ip);
+    }
+    out
+}
 /// 一份由 DotCue 提供的 HTML 簡報。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
@@ -223,6 +290,93 @@ mod tests {
         lib.remove(&deck);
         assert_eq!(lib.resolve(id, name), None);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+        Ipv4Addr::new(a, b, c, d)
+    }
+
+    fn iface(name: &str, ip: Ipv4Addr) -> (String, Ipv4Addr) {
+        (name.to_string(), ip)
+    }
+
+    fn wsl_and_wifi() -> Vec<(String, Ipv4Addr)> {
+        vec![
+            iface("vEthernet (WSL (Hyper-V firewall))", ip(172, 29, 96, 1)),
+            iface("Wi-Fi 2", ip(192, 168, 0, 101)),
+        ]
+    }
+
+    #[test]
+    fn default_route_comes_first_and_virtual_last() {
+        let r = order_lan_ips(Some(ip(192, 168, 0, 101)), &wsl_and_wifi());
+        assert_eq!(r, vec![ip(192, 168, 0, 101), ip(172, 29, 96, 1)]);
+    }
+
+    #[test]
+    fn virtual_iface_goes_last_without_default_route() {
+        let r = order_lan_ips(None, &wsl_and_wifi());
+        assert_eq!(r, vec![ip(192, 168, 0, 101), ip(172, 29, 96, 1)]);
+    }
+
+    #[test]
+    fn dedup_and_drop_unusable() {
+        let ifaces = vec![
+            iface("lo", ip(127, 0, 0, 1)),
+            iface("eth0", ip(169, 254, 1, 2)),
+            iface("eth0", ip(0, 0, 0, 0)),
+            iface("eth0", ip(10, 0, 0, 5)),
+            iface("eth1", ip(10, 0, 0, 5)),
+        ];
+        let r = order_lan_ips(Some(ip(10, 0, 0, 5)), &ifaces);
+        assert_eq!(r, vec![ip(10, 0, 0, 5)]);
+        assert!(order_lan_ips(Some(ip(127, 0, 0, 1)), &[]).is_empty());
+    }
+
+    #[test]
+    fn public_after_private_before_virtual() {
+        let ifaces = vec![
+            iface("docker0", ip(172, 17, 0, 1)),
+            iface("eth1", ip(8, 8, 4, 4)),
+            iface("eth0", ip(192, 168, 1, 9)),
+        ];
+        let r = order_lan_ips(None, &ifaces);
+        assert_eq!(
+            r,
+            vec![ip(192, 168, 1, 9), ip(8, 8, 4, 4), ip(172, 17, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn only_virtual_is_still_returned() {
+        let ifaces = vec![iface("VMware Network Adapter VMnet1", ip(192, 168, 56, 1))];
+        assert_eq!(order_lan_ips(None, &ifaces), vec![ip(192, 168, 56, 1)]);
+    }
+
+    #[test]
+    fn virtual_name_match_is_case_insensitive() {
+        for n in [
+            "VETHERNET (x)",
+            "Docker0",
+            "TAILSCALE",
+            "br-1a2b",
+            "Veth9f",
+            "UTUN3",
+            "tun0",
+            "TAP-Windows",
+            "Bluetooth 網路連線",
+            "VirtualBox Host-Only",
+        ] {
+            assert!(is_virtual_iface(n), "{n}");
+        }
+        for n in ["Wi-Fi 2", "Ethernet", "en0", "wlan0", "eth0"] {
+            assert!(!is_virtual_iface(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn print_lan_ips() {
+        println!("lan_ips() = {:?}", lan_ips());
     }
 
     #[test]
