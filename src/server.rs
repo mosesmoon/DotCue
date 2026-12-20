@@ -164,7 +164,7 @@ pub fn start(hub: Arc<Hub>, library: Arc<Library>, config: &Config) -> std::io::
         .enable_all()
         .build()?;
     let https = if config.lan {
-        match runtime.block_on(prepare_https(port)) {
+        match runtime.block_on(prepare_https(port, config.port == 0)) {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("無法開啟 HTTPS 埠（HTTP 照常運作）：{e}");
@@ -238,9 +238,18 @@ fn cached_identity() -> std::io::Result<Identity> {
 }
 
 /// 在「HTTP 埠＋1」起找可用的埠（最多 20 個）並備好 TLS 設定。
-async fn prepare_https(http_port: u16) -> std::io::Result<HttpsReady> {
+/// HTTP 埠是由系統挑的（設定為 0，測試用）時，HTTPS 也交給系統挑：
+/// 系統配發的埠號彼此相鄰，往後找很容易撞到別的伺服器剛拿到的埠。
+async fn prepare_https(http_port: u16, any_port: bool) -> std::io::Result<HttpsReady> {
     let identity = cached_identity()?;
     let tls_config = tls::rustls_config(&identity).await?;
+    if any_port {
+        let l = TcpListener::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0))?;
+        l.set_nonblocking(true)?;
+        let port = l.local_addr()?.port();
+        let server = axum_server::from_tcp_rustls(l, tls_config)?;
+        return Ok(HttpsReady { port, server });
+    }
     let mut last_err = None;
     for port in http_port.saturating_add(1)..http_port.saturating_add(21) {
         // Windows 允許萬用位址與 127.0.0.1 綁同一個埠，所以綁定成功不代表沒人在用：
