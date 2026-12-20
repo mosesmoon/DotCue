@@ -8,15 +8,19 @@ repository = "https://github.com/mosesmoon/dotcue"
 
 [dependencies]
 axum = "0.8"
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
 eframe = { version = "0.38", features = ["persistence"] }
 local-ip-address = "0.6"
 opener = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 rfd = "0.18"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+x509-parser = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
@@ -24,8 +28,10 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -33,7 +39,7 @@ windows = { version = "0.101", features = [
 winresource = "0.1"
 
 [dev-dependencies]
-ureq = { version = "3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
 
 [profile.release]
 lto = "thin"
