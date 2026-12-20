@@ -2,7 +2,7 @@
 
 用手機遙控簡報：翻頁、看講稿、跳頁、黑屏、雷射筆、聚光、畫筆。支援兩種簡報：
 
-- **HTML 簡報**：支援 HTML 格式的簡報。
+- **HTML 簡報**：內嵌 DotCue 遙控腳本的 HTML 簡報。腳本、範例與給 AI 助理的製作指引都在 [`skill/`](skill/)，協定規格在 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
 - **PowerPoint**（Windows）：DotCue 透過 COM 自動化直接操作 PowerPoint 的放映，讀出講者備註、標題和投影片縮圖。
 
 一個執行檔，不用裝 Python。手機那端是網頁，不用裝 App。
@@ -65,6 +65,16 @@ DotCue 用一層透明、置頂、滑鼠點擊會穿透的覆蓋層把指標畫�
 | PowerPoint 診斷指令 `--ppt-check` | 已驗證 |
 | 手機連不上時的排解提示 | 已完成 |
 
+### HTML 簡報製作
+
+| 功能 | 狀態 |
+| --- | --- |
+| 簡報端嵌入腳本 [`dotcue-embed.js`](skill/dotcue-deck/dotcue-embed.js)：貼進任何 HTML 簡報就能被遙控（翻頁、備註、黑屏、雷射、畫筆、配對面板） | 已驗證（桌面瀏覽器） |
+| 給 AI 助理的技能 [`skill/dotcue-deck`](skill/dotcue-deck/)：讓 AI 助理產生的簡報可以直接遙控 | 已驗證（以一個 AI 助理實測產生的簡報） |
+| 通用提示詞 [`skill/PROMPT.md`](skill/PROMPT.md)：給不支援技能格式的 AI 助理 | 已完成（尚未在其他 AI 助理上實測） |
+
+簡報沒有透過 DotCue 開啟時（例如直接點兩下檔案），仍然可以用鍵盤播放，只是不能用手機遙控。
+
 ### 平台
 
 | 平台 | HTML 簡報 | PowerPoint | 覆蓋層指標 |
@@ -77,7 +87,6 @@ DotCue 用一層透明、置頂、滑鼠點擊會穿透的覆蓋層把指標畫�
 
 這些還沒有排進時程：
 
-- 給 AI 助理使用的簡報製作指引，讓它們產生的 HTML 簡報可以直接用 DotCue 遙控。
 - macOS 上遙控 Keynote 與 Mac 版 PowerPoint。
 - 直接讀取 `.pptx` 檔的備註與標題，讓沒有 PowerPoint 的平台也看得到講稿。
 - 以模擬鍵盤的方式為其他簡報軟體翻頁。
@@ -176,6 +185,7 @@ Windows 上可以用 `powershell -ExecutionPolicy Bypass -File scripts\verify.ps
 - `src/app.rs`：管理視窗（egui）；`src/cli.rs`、`src/main.rs`：命令列
 - `assets/icon.svg`：圖示原始檔，改完執行 `scripts/render-icons.sh`
 - `scripts/make-test-deck.ps1`：產生 PowerPoint 測試簡報
+- `skill/`：簡報端嵌入腳本、範例簡報、給 AI 助理的技能與提示詞；`example.html` 內嵌的腳本必須與 `dotcue-embed.js` 一致（`tests/embed.rs` 會檢查）
 
 推送 `v` 開頭的 tag 時，GitHub Actions 會產出 Windows zip、macOS DMG、Linux AppImage 並發佈 Release。
 
