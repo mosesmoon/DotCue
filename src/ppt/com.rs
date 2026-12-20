@@ -4,14 +4,23 @@
 //! `Application.Presentations.Open`、`SlideShowSettings.Run`、`SlideShowWindow.View`
 //! 的 `Next/Previous/First/Last/GotoSlide/State/Exit`、`Slide.Export`、`DrawLine`、`EraseDrawing`。
 //! 雷射筆不經過 PowerPoint：只取放映視窗的位置，光點由 [`crate::overlay`] 的覆蓋層畫。
+//!
+//! 實機驗證（Microsoft 365 PowerPoint 16.0 x64，見 `docs/VERIFY.md`）得到的幾個事實：
+//! - `SlideShowWindow` 沒有 `HWND` 屬性（`DISP_E_MEMBERNOTFOUND`），放映視窗要自己用視窗類別
+//!   `screenClass` 找。
+//! - `DrawLine` 的座標是投影片左上角起算的點（pt），不必先設 `PointerType`；
+//!   線一律是黑色，`PointerColor` 影響不了它。
+//! - 換頁後筆跡不會消失（回到該頁還在）；`EraseDrawing` 會清掉這場放映所有投影片的筆跡。
+//! - 放映中有筆跡時 `Exit` 會跳出「是否要保留筆跡標註?」的強制回應對話框，`Exit` 卡到有人按下按鈕為止。
 
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CO_E_OBJNOTCONNECTED, DISP_E_EXCEPTION, E_FAIL, HWND, POINT, RECT, RPC_E_CALL_REJECTED,
+    CO_E_OBJNOTCONNECTED, DISP_E_EXCEPTION, E_FAIL, HWND, LPARAM, POINT, RECT, RPC_E_CALL_REJECTED,
     RPC_E_DISCONNECTED, RPC_E_SERVERCALL_RETRYLATER,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -24,8 +33,14 @@ use windows::Win32::System::Ole::{DISPID_PROPERTYPUT, GetActiveObject};
 use windows::Win32::System::Variant::{
     VARENUM, VARIANT, VT_BSTR, VT_DISPATCH, VT_I4, VT_R4, VT_R8, VariantChangeType, VariantClear,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{BSTR, GUID, HRESULT, Interface, PCWSTR, w};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetClientRect, GetWindowRect, GetWindowTextW, IsWindow,
+    IsWindowVisible,
+};
+use windows::core::{BOOL, BSTR, GUID, HRESULT, Interface, PCWSTR, w};
 
 use super::{DeckInfo, Screen, ShowApi, Source, Status, slide_rect};
 use crate::overlay::{self, Style};
@@ -37,8 +52,20 @@ const MSO_FALSE: i32 = 0;
 const PP_RUNNING: i32 = 1;
 const PP_BLACK: i32 = 3;
 const PP_WHITE: i32 = 4;
+/// 放映到最後一頁之後的「放映結束，按一下即可離開」黑畫面；這時沒有目前投影片。
+const PP_DONE: i32 = 5;
 // PpPlaceholderType
 const PP_PLACEHOLDER_BODY: i32 = 2;
+/// PowerPoint 全螢幕放映視窗的視窗類別。
+pub(super) const SHOW_CLASS: &str = "screenClass";
+
+/// 這個行程裡 [`Disp::invoke`] 因為 PowerPoint 忙碌而重試的累計次數（診斷用）。
+static BUSY_RETRIES: AtomicU32 = AtomicU32::new(0);
+
+/// 到目前為止因為 PowerPoint 忙碌而重試的次數；`--ppt-check` 用來確認正常操作下不會誤觸發。
+pub(super) fn busy_retries() -> u32 {
+    BUSY_RETRIES.load(Ordering::Relaxed)
+}
 
 /// `RPC_S_SERVER_UNAVAILABLE`（Win32 錯誤 1722）包成 HRESULT 的值；`windows` 沒有現成的 HRESULT 常數。
 const RPC_S_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x800706BA_u32 as i32);
@@ -226,7 +253,10 @@ impl Disp {
         let deadline = Instant::now() + RETRY_FOR;
         loop {
             match self.invoke_once(name, flags, &mut raw) {
-                Err(e) if e.busy() && Instant::now() < deadline => std::thread::sleep(RETRY_GAP),
+                Err(e) if e.busy() && Instant::now() < deadline => {
+                    BUSY_RETRIES.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(RETRY_GAP);
+                }
                 r => return r,
             }
         }
@@ -344,12 +374,76 @@ fn clean_text(s: &str) -> String {
         .to_owned()
 }
 
+/// 在本執行緒暫時切成 Per‑Monitor DPI 感知 V2 執行 `f`（取得實體像素座標），結束後還原。
+///
+/// `dotcue.exe` 的資訊清單已宣告 PerMonitorV2；這裡再保險一次，
+/// 免得沒有資訊清單的執行檔（例如測試）在縮放比例不是 100% 時拿到虛擬化的座標。
+pub(super) fn per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: 只改本執行緒的 DPI 感知設定，執行完立即還原成原本的值。
+    let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let r = f();
+    if !old.0.is_null() {
+        // SAFETY: 同上，還原成呼叫前的設定。
+        unsafe { SetThreadDpiAwarenessContext(old) };
+    }
+    r
+}
+
+/// 視窗類別名稱。
+pub(super) fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: buf 是呼叫期間有效的緩衝區，長度由切片提供。
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// 視窗標題。
+pub(super) fn window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: 同上。
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// 列出所有看得見的頂層視窗中，類別是 `class` 的那些（依 Z 順序，最上面的排第一）。
+pub(super) fn visible_windows(class: &str) -> Vec<HWND> {
+    top_level_windows()
+        .into_iter()
+        .filter(|&h| window_class(h) == class)
+        .collect()
+}
+
+/// 列出所有看得見的頂層視窗（依 Z 順序，最上面的排第一）。
+pub(super) fn top_level_windows() -> Vec<HWND> {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam 是下面傳進來的 &mut Vec<HWND>，EnumWindows 是同步呼叫，回傳前一直有效。
+        let all = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+        all.push(hwnd);
+        BOOL(1)
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: 回呼只透過 LPARAM 取得 all 的可變參照。
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
+    }
+    all.into_iter()
+        // SAFETY: hwnd 來自 EnumWindows；視窗在這之間關掉也只會回傳 false。
+        .filter(|&h| unsafe { IsWindowVisible(h) }.as_bool())
+        .collect()
+}
+
+fn hwnd_of(raw: isize) -> HWND {
+    HWND(raw as *mut core::ffi::c_void)
+}
+
 pub struct Show {
     presentation: Disp,
     window: Disp,
     view: Disp,
     app: Disp,
     size: (f64, f64),
+    /// 上一次找到的放映視窗代碼（`SlideShowWindow` 沒有 `HWND` 屬性，要自己找）。
+    show_hwnd: Option<isize>,
     /// 上一次成功設定的畫筆顏色（0xBBGGRR）；沒變就不重設，省兩次跨行程呼叫。
     pen_color: Option<i32>,
     // 一定要放最後：欄位依宣告順序釋放，所有 COM 物件都要在 CoUninitialize 之前釋放。
@@ -456,6 +550,7 @@ impl Show {
             view,
             app,
             size,
+            show_hwnd: None,
             pen_color: None,
             _com: com,
         })
@@ -500,28 +595,90 @@ impl Show {
         read().unwrap_or_default()
     }
 
+    /// 這場放映的視窗代碼。
+    ///
+    /// `SlideShowWindow` 沒有 `HWND` 屬性，所以列出所有看得見的 `screenClass` 視窗來挑：
+    /// 只有一個就是它；有好幾個（同時放映多份簡報）時，挑標題含有簡報檔名
+    /// （例如「PowerPoint 投影片放映  -  檔名.pptx」，唯讀時後面再加「  -  唯讀」）、
+    /// 且位置大小最接近 `SlideShowWindow.Left/Top/Width/Height`（點）的那一個。
+    /// 找到後記下來，視窗還在就直接用。
+    fn show_window(&mut self) -> Result<HWND, String> {
+        if let Some(h) = self.show_hwnd.map(hwnd_of)
+            // SAFETY: IsWindow／IsWindowVisible 對已經關掉的代碼只會回傳 false。
+            && unsafe { IsWindow(Some(h)) }.as_bool()
+            && unsafe { IsWindowVisible(h) }.as_bool()
+            && window_class(h) == SHOW_CLASS
+        {
+            return Ok(h);
+        }
+        let found = per_monitor_dpi(|| visible_windows(SHOW_CLASS));
+        let hwnd = match found.as_slice() {
+            [] => return Err("找不到 PowerPoint 的放映視窗".into()),
+            [only] => *only,
+            many => self.pick_show_window(many),
+        };
+        self.show_hwnd = Some(hwnd.0 as isize);
+        Ok(hwnd)
+    }
+
+    /// 從好幾個放映視窗裡挑出這場放映的那一個（見 [`Show::show_window`]）。
+    fn pick_show_window(&self, candidates: &[HWND]) -> HWND {
+        let name = self.presentation.text("Name").unwrap_or_default();
+        let named: Vec<HWND> = candidates
+            .iter()
+            .copied()
+            .filter(|&h| !name.is_empty() && window_text(h).contains(&name))
+            .collect();
+        let pool = if named.is_empty() { candidates } else { &named };
+        // SlideShowWindow 的位置大小（點），換成各視窗所在螢幕的實體像素後比對
+        let points = ["Left", "Top", "Width", "Height"]
+            .map(|p| self.window.get(p).and_then(|v| v.to_f64()).unwrap_or(0.0));
+        let distance = |h: HWND| -> f64 {
+            per_monitor_dpi(|| {
+                let mut r = RECT::default();
+                // SAFETY: h 是剛列舉到的視窗；r 是呼叫期間有效的區域變數。
+                if unsafe { GetWindowRect(h, &mut r) }.is_err() {
+                    return f64::MAX;
+                }
+                // SAFETY: 同上。
+                let scale = f64::from(unsafe { GetDpiForWindow(h) }.max(1)) / 72.0;
+                let px = [r.left, r.top, r.right - r.left, r.bottom - r.top].map(f64::from);
+                px.iter()
+                    .zip(points)
+                    .map(|(a, b)| (a - b * scale).abs())
+                    .sum()
+            })
+        };
+        pool.iter()
+            .copied()
+            .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+            .unwrap_or(candidates[0])
+    }
+
     /// 放映視窗客戶區在虛擬桌面上的範圍（實體像素）。
-    fn client_rect(&self) -> Result<overlay::Rect, String> {
-        let hwnd = HWND(self.window.int("HWND")? as isize as *mut core::ffi::c_void);
-        let mut rect = RECT::default();
-        // SAFETY: hwnd 是 PowerPoint 給的放映視窗代碼；rect 是呼叫期間有效的區域變數。
-        unsafe { GetClientRect(hwnd, &mut rect) }.map_err(|e| e.message().to_string())?;
-        // 客戶區左上角換成螢幕座標（第二螢幕可能是負值）
-        let mut origin = POINT { x: 0, y: 0 };
-        // SAFETY: 同上；origin 是呼叫期間有效的區域變數。
-        unsafe { ClientToScreen(hwnd, &mut origin) }
-            .ok()
-            .map_err(|e| e.message().to_string())?;
-        Ok(overlay::Rect {
-            x: origin.x,
-            y: origin.y,
-            w: rect.right - rect.left,
-            h: rect.bottom - rect.top,
+    fn client_rect(&mut self) -> Result<overlay::Rect, String> {
+        let hwnd = self.show_window()?;
+        per_monitor_dpi(|| {
+            let mut rect = RECT::default();
+            // SAFETY: hwnd 是剛確認過的放映視窗代碼；rect 是呼叫期間有效的區域變數。
+            unsafe { GetClientRect(hwnd, &mut rect) }.map_err(|e| e.message().to_string())?;
+            // 客戶區左上角換成螢幕座標（第二螢幕可能是負值）
+            let mut origin = POINT { x: 0, y: 0 };
+            // SAFETY: 同上；origin 是呼叫期間有效的區域變數。
+            unsafe { ClientToScreen(hwnd, &mut origin) }
+                .ok()
+                .map_err(|e| e.message().to_string())?;
+            Ok(overlay::Rect {
+                x: origin.x,
+                y: origin.y,
+                w: rect.right - rect.left,
+                h: rect.bottom - rect.top,
+            })
         })
     }
 
     /// 放映視窗裡投影片實際顯示的範圍（扣掉黑邊）。讀不到投影片長寬比時用整個客戶區。
-    fn slide_area(&self) -> Result<overlay::Rect, String> {
+    fn slide_area(&mut self) -> Result<overlay::Rect, String> {
         slide_rect(self.client_rect()?, self.size.0 / self.size.1)
     }
 
@@ -535,12 +692,21 @@ impl Show {
             return Ok(None);
         }
         let state = self.view.int("State")?;
-        let page = match self.view.obj("Slide").and_then(|s| s.int("SlideIndex")) {
-            Ok(n) => n.max(1) as u32,
-            // 忙碌或物件失效不是「沒有目前投影片」，照實回報，免得誤報成最後一頁
-            Err(e) if e.busy() || e.gone() => return Err(e),
-            // 放映到最後的黑畫面時沒有目前投影片
-            Err(_) => self.presentation.obj("Slides")?.int("Count")?.max(1) as u32,
+        let last = || -> Result<u32, ComError> {
+            Ok(self.presentation.obj("Slides")?.int("Count")?.max(1) as u32)
+        };
+        let page = if state == PP_DONE {
+            // 最後一頁再按下一頁：「放映結束」黑畫面，沒有目前投影片，回報最後一頁
+            // （實測再按一次下一頁 PowerPoint 就會結束放映）。
+            last()?
+        } else {
+            match self.view.obj("Slide").and_then(|s| s.int("SlideIndex")) {
+                Ok(n) => n.max(1) as u32,
+                // 忙碌或物件失效不是「沒有目前投影片」，照實回報，免得誤報成最後一頁
+                Err(e) if e.busy() || e.gone() => return Err(e),
+                // 保險：其他讀不到目前投影片的情況也當成最後一頁
+                Err(_) => last()?,
+            }
         };
         let screen = match state {
             PP_BLACK => Screen::Black,
@@ -645,7 +811,9 @@ impl ShowApi for Show {
     }
 
     fn draw(&mut self, from: (f64, f64), to: (f64, f64), color: u32) -> Result<(), String> {
-        // PowerPoint 的顏色是 0xBBGGRR
+        // PowerPoint 的顏色是 0xBBGGRR。
+        // 注意：實測 Microsoft 365（16.0.20625）的 DrawLine 一律畫黑線，不受 PointerColor 影響；
+        // 這裡照樣設定，留給會採用它的版本（設定失敗不影響畫線）。
         let bgr = (((color & 0xFF) << 16) | (color & 0xFF00) | ((color >> 16) & 0xFF)) as i32;
         if self.pen_color != Some(bgr) {
             // 設定顏色失敗不影響畫線；沒記下來，下一段會再試一次。
@@ -655,6 +823,7 @@ impl ShowApi for Show {
                 .and_then(|c| c.put("RGB", Var::i32(bgr)));
             self.pen_color = set.ok().map(|()| bgr);
         }
+        // 座標單位是點，原點是投影片左上角（不是視窗），不必先把 PointerType 設成畫筆。
         let (w, h) = self.size;
         Ok(self
             .view
@@ -675,6 +844,10 @@ impl ShowApi for Show {
     }
 
     fn end(&mut self) -> Result<(), String> {
+        // 放映中有筆跡時直接 Exit，PowerPoint 會跳出「是否要保留筆跡標註?」的強制回應對話框，
+        // Exit 會一直卡到有人按下按鈕。EraseDrawing 會清掉這場放映所有投影片的筆跡（實測），
+        // 先清掉就不會問。清除失敗不影響結束放映。
+        let _ = self.view.call("EraseDrawing", vec![]);
         Ok(self.view.call("Exit", vec![]).map(drop)?)
     }
 }
