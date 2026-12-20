@@ -1,6 +1,6 @@
 //! 網頁伺服器：提供簡報檔、手機遙控頁，以及簡報和手機互相傳訊的 API。
 //!
-//! 和模板內建的 present.py 相容的路徑：
+//! 路徑：
 //! - `GET  /api/info`                     本機 IP 和埠號（簡報用來產生 QR Code）
 //! - `GET  /api/qr.svg?text=…`            QR Code
 //! - `GET  /remote`                       手機遙控頁

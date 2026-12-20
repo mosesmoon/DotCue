@@ -113,7 +113,7 @@ impl Served {
 }
 
 /// 允許瀏覽器讀取的檔案清單。只有加進來的簡報（和選擇開放的資料夾）讀得到，
-/// 不像原本的 present.py 會把整個資料夾開放給同一個網路的所有人。
+/// 不會把整個資料夾開放給同一個網路的所有人。
 #[derive(Default)]
 pub struct Library {
     decks: Mutex<HashMap<String, Served>>,
