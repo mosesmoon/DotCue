@@ -189,12 +189,13 @@ const lift=e=>{if(tab==='laser'){dot=null;send({t:'laser',off:1});repaint()}
   else if(tab==='page'){const dx=e.clientX-x0,dy=e.clientY-y0;if(Math.abs(dx)>40&&Math.abs(dx)>Math.abs(dy))key(dx<0?'ArrowRight':'ArrowLeft')}};
 scr.addEventListener('pointerup',lift);scr.addEventListener('pointercancel',lift);
 
-/* 指標樣式：只有覆蓋層可用時才顯示選項；不可用時指令不帶 s（等同紅色，與舊簡報相容） */
+/* 指標樣式：狀態有 pointer 清單就照清單（簡報端自己宣告畫得出的樣式）；沒有時，HTML 簡報只有覆蓋層可用才顯示全部。
+   沒有可用樣式時不顯示選項，指令不帶 s（等同紅色，與舊簡報相容） */
 const COL={r:'#FF1010',g:'#39FF14',b:'#1040FF'},STY=['r','g','b','spot'];
 let info={https:null,overlay:false},style=STY.includes(keep('style'))?keep('style'):'r';
 function loadInfo(cur){return fetch('/api/info',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null).then(j=>{if(cur&&es!==cur)return info;
   const h=j?+j.https:0;info={https:h>0&&h<65536?Math.floor(h):null,overlay:!!j&&j.overlay===true};styles();return info})}
-function avail(){const l=S.kind==='ppt'?(Array.isArray(S.pointer)?S.pointer:[]):info.overlay?STY:[];return STY.filter(x=>l.includes(x))}
+function avail(){const l=Array.isArray(S.pointer)?S.pointer:S.kind==='ppt'?[]:info.overlay?STY:[];return STY.filter(x=>l.includes(x))}
 function sty(){const a=avail();return a.length?(a.includes(style)?style:a[0]):''}
 function styles(){const a=avail(),s=sty();$('#styles').hidden=!a.length;
   $$('#styles button').forEach(b=>{b.hidden=!a.includes(b.dataset.s);b.classList.toggle('sel',b.dataset.s===s)});repaint()}

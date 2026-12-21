@@ -217,6 +217,7 @@
       title: clean(typeof opts.title === 'string' ? opts.title : D.title || pageTitle(1)),
       n, page: current(), blank, deck: location.pathname, aspect: lastAspect,
       titles: list.map(pageTitle), notes: list.map(pageNotes),
+      pointer: ['r', 'g', 'b', 'spot'], // 宣告這份腳本畫得出的雷射樣式，手機據此顯示選項
     };
   }
   /* 狀態依序送出；送出中又有變化就合併成下一筆 */
@@ -372,7 +373,7 @@
     probe();
   }
   const api = {
-    version: 1,
+    version: 2,
     /* 設定 adapter；可以在腳本載入後的任何時候呼叫 */
     init(o) { adopt(o); if (booted) { prepare(); sync(); if (live) post(fullState()); } return api; },
     /* 簡報自己換頁之後呼叫，立刻回報（不呼叫也會在半秒內偵測到） */

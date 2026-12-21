@@ -50,6 +50,23 @@ fn embed_script_can_be_inlined_and_speaks_the_protocol() {
     }
 }
 
+#[test]
+fn embed_full_state_declares_all_laser_styles() {
+    let src = lf(EMBED);
+    let full = src
+        .split("function fullState()")
+        .nth(1)
+        .and_then(|s| s.split("/* 狀態依序送出").next())
+        .expect("找不到 fullState");
+    let line = full
+        .lines()
+        .find(|l| l.trim_start().starts_with("pointer:"))
+        .expect("完整狀態少了 pointer 欄位");
+    for style in ["'r'", "'g'", "'b'", "'spot'"] {
+        assert!(line.contains(style), "pointer 少了 {style}");
+    }
+}
+
 struct Events(BufReader<TcpStream>);
 
 impl Events {
