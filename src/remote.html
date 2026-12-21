@@ -208,7 +208,8 @@ const BASE=50,DEAD=1.2,TAU=.03,GAP=28; /* 靈敏度 1.0＝轉 50° 掃過整個�
 let sens=Math.min(3,Math.max(.5,+keep('gyro')||1));
 if(secure&&!hasDM)gy.dead=true;
 const aim=$('#aim'),dp=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],clamp=v=>Math.min(1,Math.max(0,v));
-/* 裝置座標：x 向右、y 向上、z 垂直螢幕朝外；rotationRate 的 beta/gamma/alpha 依序是繞 x/y/z 的角速度。
+/* 裝置座標：x 向右、y 向上、z 垂直螢幕朝外；rotationRate 的 alpha/beta/gamma 依序是繞 x/y/z 的角速度
+   （各家瀏覽器的實際行為；和 deviceorientation 事件的 alpha＝繞 z 不同）。
    依畫面轉向列出「畫面往上」U 與「畫面往右」R 在裝置座標中的方向（window.orientation 的 -90 等於 270） */
 const ORI={0:[[0,1,0],[1,0,0]],90:[[1,0,0],[0,-1,0]],180:[[0,-1,0],[-1,0,0]],270:[[-1,0,0],[0,1,0]]};
 function angle(){const o=screen.orientation,a=o&&typeof o.angle==='number'?o.angle:(+window.orientation||0);return((Math.round(a/90)*90)%360+360)%360}
@@ -227,7 +228,7 @@ function onMotion(e){const r=e.rotationRate;if(!r||(r.alpha==null&&r.beta==null&
   const now=e.timeStamp||performance.now();let dt=gy.t?(now-gy.t)/1000:0;gy.t=now;
   if(!(dt>0)){const iv=+e.interval;dt=iv>0?(iv<1?iv:iv/1000):0}
   if(!(dt>0)||dt>.1)return;
-  const[U,R]=ORI[angle()],w=[r.beta||0,r.gamma||0,r.alpha||0],v=gy.gv;let u;
+  const[U,R]=ORI[angle()],w=[r.alpha||0,r.beta||0,r.gamma||0],v=gy.gv;let u;
   /* 偏航軸取「鉛直向上」：用低通後的重力方向，並依畫面上方與螢幕朝外的分量統一正負號（各平台重力正負號不一致） */
   if(v&&Math.hypot(v[0],v[1],v[2])>2){const n=Math.hypot(v[0],v[1],v[2]),s=dp(v,U)+v[2]>=0?1:-1;u=[s*v[0]/n,s*v[1]/n,s*v[2]/n]}
   else u=[U[0]*.6,U[1]*.6,U[2]*.6+.8];
