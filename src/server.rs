@@ -340,10 +340,12 @@ fn cross_site(req: &Request) -> bool {
     let Some(origin) = req.headers().get(header::ORIGIN) else {
         return false;
     };
+    // HTTP/2 沒有 `Host` 標頭，主機寫在 `:authority`，要從請求的 URI 讀。
     let host = req
         .headers()
         .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
     !origin
         .to_str()
         .ok()
@@ -720,4 +722,41 @@ fn escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn post(uri: &str, host: Option<&str>, origin: &str) -> Request {
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::ORIGIN, origin);
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    /// HTTP/2 的請求沒有 `Host` 標頭，主機在 URI 裡；同源的不能被當成跨網站。
+    #[test]
+    fn http2_requests_use_the_uri_authority() {
+        let uri = "https://192.168.1.20:8766/api/s/314159/cmd";
+        assert!(!cross_site(&post(uri, None, "https://192.168.1.20:8766")));
+        assert!(cross_site(&post(uri, None, "https://192.168.1.20:8765")));
+        assert!(cross_site(&post(uri, None, "https://evil.example")));
+        assert!(cross_site(&post(uri, None, "null")));
+    }
+
+    /// HTTP/1.1：有 `Host` 就以它為準；兩者都沒有時一律拒絕。
+    #[test]
+    fn http1_requests_use_the_host_header() {
+        let path = "/api/s/314159/cmd";
+        let host = Some("192.168.1.20:8765");
+        assert!(!cross_site(&post(path, host, "http://192.168.1.20:8765")));
+        assert!(cross_site(&post(path, host, "http://192.168.1.20:8766")));
+        assert!(cross_site(&post(path, None, "http://192.168.1.20:8765")));
+    }
 }
